@@ -31,8 +31,6 @@ class MossAudioTokenizerBackboneConfig(PreTrainedConfig):
         Input hidden sizes for transformer stages.
     output_hidden_sizes (`List[int]`, *optional*):
         Output hidden sizes for transformer stages.
-    hidden_sizes (`List[int]`, *optional*):
-        Hidden dimensions for transformer stages.
     num_attention_heads (`List[int]`, *optional*):
         Number of attention heads for transformer stages.
     num_hidden_layers (`List[int]`, *optional*):
@@ -87,8 +85,6 @@ class MossAudioTokenizerEncoderConfig(MossAudioTokenizerBackboneConfig):
         Input hidden sizes for transformer stages.
     output_hidden_sizes (`List[int]`, *optional*):
         Output hidden sizes for transformer stages.
-    hidden_sizes (`List[int]`, *optional*):
-        Hidden dimensions for transformer stages.
     num_attention_heads (`List[int]`, *optional*):
         Number of attention heads for transformer stages.
     num_hidden_layers (`List[int]`, *optional*):
@@ -103,13 +99,13 @@ class MossAudioTokenizerEncoderConfig(MossAudioTokenizerBackboneConfig):
     base_config_key = "encoder_config"
 
     downsampling_ratios: list[int] | tuple[int, ...] = (240, 2, 2, 2)
-    transformer_first = False
-    input_hidden_sizes = (240, 768, 768, 1280)
-    output_hidden_sizes = (384, 384, 640, 768)
-    hidden_sizes = (768, 768, 768, 1280)
-    num_attention_heads = (12, 12, 12, 20)
-    num_hidden_layers = (12, 12, 12, 32)
-    intermediate_sizes = (3072, 3072, 3072, 5120)
+    transformer_first: bool = False
+    input_hidden_sizes: list[int] | tuple[int, ...] = (240, 768, 768, 1280)
+    output_hidden_sizes: list[int] | tuple[int, ...] = (384, 384, 640, 768)
+    hidden_sizes: list[int] | tuple[int, ...] = (768, 768, 768, 1280)
+    num_attention_heads: list[int] | tuple[int, ...] = (12, 12, 12, 20)
+    num_hidden_layers: list[int] | tuple[int, ...] = (12, 12, 12, 32)
+    intermediate_sizes: list[int] | tuple[int, ...] = (3072, 3072, 3072, 5120)
 
     def __post_init__(self, **kwargs):
         self.downsampling_ratios = list(self.downsampling_ratios)
@@ -130,8 +126,6 @@ class MossAudioTokenizerDecoderConfig(MossAudioTokenizerBackboneConfig):
         Input hidden sizes for transformer stages.
     output_hidden_sizes (`List[int]`, *optional*):
         Output hidden sizes for transformer stages.
-    hidden_sizes (`List[int]`, *optional*):
-        Hidden dimensions for transformer stages.
     num_attention_heads (`List[int]`, *optional*):
         Number of attention heads for transformer stages.
     num_hidden_layers (`List[int]`, *optional*):
@@ -146,13 +140,13 @@ class MossAudioTokenizerDecoderConfig(MossAudioTokenizerBackboneConfig):
     base_config_key = "decoder_config"
 
     upsampling_ratios: list[int] | tuple[int, ...] = (2, 2, 2, 240)
-    transformer_first = True
-    input_hidden_sizes = (768, 640, 384, 384)
-    output_hidden_sizes = (1280, 768, 768, 240)
-    hidden_sizes = (1280, 768, 768, 768)
-    num_attention_heads = (20, 12, 12, 12)
-    num_hidden_layers = (32, 12, 12, 12)
-    intermediate_sizes = (5120, 3072, 3072, 3072)
+    transformer_first: bool = True
+    input_hidden_sizes: list[int] | tuple[int, ...] = (768, 640, 384, 384)
+    output_hidden_sizes: list[int] | tuple[int, ...] = (1280, 768, 768, 240)
+    hidden_sizes: list[int] | tuple[int, ...] = (1280, 768, 768, 768)
+    num_attention_heads: list[int] | tuple[int, ...] = (20, 12, 12, 12)
+    num_hidden_layers: list[int] | tuple[int, ...] = (32, 12, 12, 12)
+    intermediate_sizes: list[int] | tuple[int, ...] = (5120, 3072, 3072, 3072)
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = list(self.upsampling_ratios)
@@ -173,8 +167,6 @@ class MossAudioTokenizerQuantizerConfig(PreTrainedConfig):
         Number of residual quantizers.
     codebook_size (`int`, *optional*, defaults to 1024):
         Number of entries in each codebook.
-    codebook_dim (`int`, *optional*, defaults to 8):
-        Dimension of each codebook entry.
     """
 
     model_type = "moss-audio-tokenizer-quantizer"
@@ -192,8 +184,6 @@ class MossAudioTokenizerQuantizerConfig(PreTrainedConfig):
 @strict
 class MossAudioTokenizerConfig(PreTrainedConfig):
     r"""
-    sampling_rate (`int`, *optional*, defaults to 24000):
-        The sampling rate at which the audio waveform should be digitalized expressed in hertz (Hz).
     hop_length (`int`, *optional*, defaults to 1920):
         Number of waveform samples between consecutive audio code frames.
     sliding_window_duration (`float`, *optional*, defaults to 10.0):
