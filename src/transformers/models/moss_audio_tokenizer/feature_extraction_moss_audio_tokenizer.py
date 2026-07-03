@@ -15,6 +15,7 @@
 
 import numpy as np
 
+from ...audio_utils import AudioInput, make_list_of_audio
 from ...feature_extraction_sequence_utils import SequenceFeatureExtractor
 from ...feature_extraction_utils import BatchFeature
 from ...utils import PaddingStrategy, TensorType, logging
@@ -56,7 +57,7 @@ class MossAudioTokenizerFeatureExtractor(SequenceFeatureExtractor):
 
     def __call__(
         self,
-        raw_audio: np.ndarray | list[float] | list[np.ndarray] | list[list[float]],
+        raw_audio: AudioInput | list[AudioInput],
         padding: bool | str | PaddingStrategy | None = True,
         truncation: bool | None = False,
         max_length: int | None = None,
@@ -102,15 +103,7 @@ class MossAudioTokenizerFeatureExtractor(SequenceFeatureExtractor):
         if padding and truncation:
             raise ValueError("Both padding and truncation were set. Make sure you only set one.")
 
-        is_batched = bool(
-            isinstance(raw_audio, (list, tuple))
-            and len(raw_audio) > 0
-            and isinstance(raw_audio[0], (np.ndarray, list))
-        )
-        if is_batched:
-            raw_audio = [np.asarray(audio, dtype=np.float32) for audio in raw_audio]
-        else:
-            raw_audio = [np.asarray(raw_audio, dtype=np.float32)]
+        raw_audio = [np.asarray(audio, dtype=np.float32) for audio in make_list_of_audio(raw_audio)]
 
         for example in raw_audio:
             if example.ndim != 1:

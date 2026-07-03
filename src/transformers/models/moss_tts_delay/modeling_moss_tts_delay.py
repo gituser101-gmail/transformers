@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import CrossEntropyLoss
 from tqdm import tqdm
 
@@ -34,13 +35,106 @@ from ...utils import (
 )
 from ..auto import AutoModel
 from .configuration_moss_tts_delay import MossTTSDelayConfig
-from .inference_utils import find_last_equal_C, sample_token
 from .processing_moss_tts_delay import AssistantMessage, MossTTSDelayProcessor, UserMessage
 
 
 logger = logging.get_logger(__name__)
 
 _CONFIG_FOR_DOC = "MossTTSDelayConfig"
+
+
+def _apply_top_k(logits: torch.Tensor, top_k: int) -> torch.Tensor:
+    batch_size, vocab_size = logits.shape
+    top_k = min(top_k, vocab_size)
+    top_k_values, top_k_indices = torch.topk(logits, top_k, dim=-1)
+    filtered_logits = torch.full_like(logits, float("-inf"))
+    batch_indices = torch.arange(batch_size, device=logits.device).unsqueeze(-1)
+    filtered_logits[batch_indices, top_k_indices] = top_k_values
+    return filtered_logits
+
+
+def _apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
+    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+
+    sorted_indices_to_remove = cumulative_probs > top_p
+    sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+    sorted_indices_to_remove[..., 0] = False
+    indices_to_remove = torch.zeros_like(logits, dtype=torch.bool).scatter_(
+        dim=-1, index=sorted_indices, src=sorted_indices_to_remove
+    )
+
+    logits[indices_to_remove] = float("-inf")
+    return logits
+
+
+def _apply_repetition_penalty(
+    logits: torch.Tensor,
+    prev_tokens: torch.LongTensor | None,
+    penalty: float,
+) -> torch.Tensor:
+    if penalty == 1.0 or prev_tokens is None:
+        return logits
+
+    if logits.dim() == 2:
+        unique_tokens = torch.unique(prev_tokens.reshape(-1))
+        token_logits = logits[:, unique_tokens]
+        pos_mask = token_logits > 0
+        token_logits[pos_mask] /= penalty
+        token_logits[~pos_mask] *= penalty
+        logits[:, unique_tokens] = token_logits
+        return logits
+
+    for head_idx in range(logits.shape[1]):
+        unique_tokens = torch.unique(prev_tokens[..., head_idx].reshape(-1))
+        if unique_tokens.numel() == 0:
+            continue
+
+        token_logits = logits[:, head_idx, unique_tokens]
+        pos_mask = token_logits > 0
+        token_logits[pos_mask] /= penalty
+        token_logits[~pos_mask] *= penalty
+        logits[:, head_idx, unique_tokens] = token_logits
+
+    return logits
+
+
+def _sample_token(
+    logits: torch.Tensor,
+    prev_tokens: torch.LongTensor | None = None,
+    repetition_penalty: float = 1.0,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    do_sample: bool = True,
+) -> torch.Tensor:
+    vocab_size = logits.size(-1)
+    logits = _apply_repetition_penalty(logits, prev_tokens, repetition_penalty)
+
+    if not do_sample:
+        return torch.argmax(logits, dim=-1)
+
+    original_shape = logits.shape
+    reshaped_logits = logits.view(-1, vocab_size)
+
+    if top_k is not None and top_k > 0:
+        reshaped_logits = _apply_top_k(reshaped_logits, top_k)
+
+    if top_p is not None and top_p < 1.0:
+        reshaped_logits = _apply_top_p(reshaped_logits, top_p)
+
+    probs = F.softmax(reshaped_logits, dim=-1)
+    next_tokens = torch.multinomial(probs, num_samples=1)
+    return next_tokens.view(original_shape[:-1])
+
+
+def _find_last_equal(tensor: torch.Tensor, value: int) -> torch.Tensor:
+    mask = (tensor == value).int()
+    flipped_indices = mask.flip(dims=[1]).argmax(dim=1)
+    last_indices = (tensor.shape[1] - 1) - flipped_indices
+    no_match = tensor[torch.arange(tensor.shape[0], device=tensor.device), last_indices] != value
+    last_indices[no_match] = -1
+    return last_indices
 
 
 @dataclass
@@ -428,7 +522,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         is_continuation = (input_ids[:, -1, 0] == self.config.audio_start_token_id) | (
             input_ids[:, -1, 0] == self.config.audio_assistant_gen_slot_token_id
         )
-        audio_start_indices = find_last_equal_C(input_ids[..., 0], self.config.audio_start_token_id)
+        audio_start_indices = _find_last_equal(input_ids[..., 0], self.config.audio_start_token_id)
         audio_start_mask = is_continuation & (audio_start_indices != -1)
         audio_lengths[audio_start_mask] = seq_len - audio_start_indices[audio_start_mask]
 
@@ -479,7 +573,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
             if time_step <= n_vq:
                 next_token_logits[0][..., self.config.im_end_token_id] = float("-inf")
 
-            next_text_token[sampling_text_mask] = sample_token(
+            next_text_token[sampling_text_mask] = _sample_token(
                 logits=next_token_logits[0][sampling_text_mask],
                 top_p=text_top_p,
                 top_k=text_top_k,
@@ -506,7 +600,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
                 audio_logits = torch.stack(next_token_logits[2:], dim=1)[sampling_audio_mask[:, 1:]]
                 audio_ch0_logits[..., self.config.audio_pad_code] = float("-inf")
                 audio_logits[..., self.config.audio_pad_code] = float("-inf")
-                next_audio_tokens[:, 0][sampling_audio_mask[:, 0]] = sample_token(
+                next_audio_tokens[:, 0][sampling_audio_mask[:, 0]] = _sample_token(
                     logits=audio_ch0_logits,
                     prev_tokens=generation_ids[:, :, 1],
                     repetition_penalty=audio_repetition_penalty,
@@ -514,7 +608,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
                     top_k=audio_top_k,
                     do_sample=audio_do_sample,
                 )
-                next_audio_tokens[:, 1:][sampling_audio_mask[:, 1:]] = sample_token(
+                next_audio_tokens[:, 1:][sampling_audio_mask[:, 1:]] = _sample_token(
                     logits=audio_logits,
                     prev_tokens=generation_ids[:, :, 2:],
                     repetition_penalty=audio_repetition_penalty,
@@ -543,7 +637,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
             if is_stopping.sum() == batch_size:
                 break
 
-        start_indices = find_last_equal_C(input_ids[..., 0], self.config.im_start_token_id) + 3
+        start_indices = _find_last_equal(input_ids[..., 0], self.config.im_start_token_id) + 3
         start_lengths = seq_len - start_indices
 
         output = []

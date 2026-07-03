@@ -40,15 +40,15 @@ if is_torch_available():
 def get_moss_audio_tokenizer_config(**kwargs):
     return MossAudioTokenizerConfig(
         sampling_rate=16000,
-        downsample_rate=4,
-        causal_transformer_context_duration=1.0,
-        encoder_config=MossAudioTokenizerEncoderConfig(patch_sizes=[4], input_dimensions=[]),
-        decoder_config=MossAudioTokenizerDecoderConfig(patch_sizes=[4], input_dimensions=[]),
+        hop_length=4,
+        sliding_window_duration=1.0,
+        encoder_config=MossAudioTokenizerEncoderConfig(downsampling_ratios=[4], input_hidden_sizes=[]),
+        decoder_config=MossAudioTokenizerDecoderConfig(upsampling_ratios=[4], input_hidden_sizes=[]),
         quantizer_config=MossAudioTokenizerQuantizerConfig(
-            input_dim=4,
-            rvq_dim=4,
-            output_dim=4,
-            num_quantizers=2,
+            input_hidden_size=4,
+            hidden_size=4,
+            output_hidden_size=4,
+            n_codebooks=2,
             codebook_size=16,
             codebook_dim=2,
         ),
@@ -78,15 +78,15 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
     def test_sub_configs(self):
         config = MossAudioTokenizerConfig(
             sampling_rate=16000,
-            downsample_rate=4,
-            causal_transformer_context_duration=1.0,
-            encoder_config=MossAudioTokenizerEncoderConfig(patch_sizes=[4], input_dimensions=[]),
-            decoder_config=MossAudioTokenizerDecoderConfig(patch_sizes=[4], input_dimensions=[]),
+            hop_length=4,
+            sliding_window_duration=1.0,
+            encoder_config=MossAudioTokenizerEncoderConfig(downsampling_ratios=[4], input_hidden_sizes=[]),
+            decoder_config=MossAudioTokenizerDecoderConfig(upsampling_ratios=[4], input_hidden_sizes=[]),
             quantizer_config=MossAudioTokenizerQuantizerConfig(
-                input_dim=4,
-                rvq_dim=4,
-                output_dim=4,
-                num_quantizers=2,
+                input_hidden_size=4,
+                hidden_size=4,
+                output_hidden_size=4,
+                n_codebooks=2,
                 codebook_size=16,
                 codebook_dim=2,
             ),
@@ -96,10 +96,10 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
         self.assertIsInstance(config.decoder_config, MossAudioTokenizerDecoderConfig)
         self.assertIsInstance(config.quantizer_config, MossAudioTokenizerQuantizerConfig)
         self.assertEqual(config.sampling_rate, 16000)
-        self.assertEqual(config.encoder_config.patch_sizes, [4])
-        self.assertEqual(config.encoder_config.input_dimensions, [])
-        self.assertEqual(config.decoder_config.patch_sizes, [4])
-        self.assertEqual(config.decoder_config.input_dimensions, [])
+        self.assertEqual(config.encoder_config.downsampling_ratios, [4])
+        self.assertEqual(config.encoder_config.input_hidden_sizes, [])
+        self.assertEqual(config.decoder_config.upsampling_ratios, [4])
+        self.assertEqual(config.decoder_config.input_hidden_sizes, [])
 
         config_dict = config.to_dict()
         self.assertIn("encoder_config", config_dict)
@@ -108,16 +108,16 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
         self.assertNotIn("quantizer_type", config_dict["quantizer_config"])
 
         transformer_encoder_config = MossAudioTokenizerEncoderConfig(
-            patch_sizes=[],
-            input_dimensions=[4],
-            output_dimensions=[4],
-            d_models=[4],
-            num_heads=[1],
-            num_layers=[1],
-            dim_feedforward=[8],
-            hidden_act="relu",
+            downsampling_ratios=[],
+            input_hidden_sizes=[4],
+            output_hidden_sizes=[4],
+            hidden_sizes=[4],
+            num_attention_heads=[1],
+            num_hidden_layers=[1],
+            intermediate_sizes=[8],
+            layer_scale_init_value=0.02,
         )
-        self.assertEqual(transformer_encoder_config.hidden_act, ["relu"])
+        self.assertEqual(transformer_encoder_config.layer_scale_init_value, 0.02)
 
     def test_encode_decode_and_forward(self):
         config = get_moss_audio_tokenizer_config()
@@ -126,7 +126,7 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
 
         with torch.no_grad():
             encoded = model.encode(input_values, return_dict=True)
-            self.assertEqual(encoded.audio_codes.shape, (2, config.num_quantizers, 8))
+            self.assertEqual(encoded.audio_codes.shape, (2, config.quantizer_config.n_codebooks, 8))
             self.assertEqual(encoded.audio_codes_lengths.tolist(), [8, 8])
 
             decoded = model.decode(encoded.audio_codes, return_dict=True)
@@ -136,7 +136,7 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
             outputs = model(input_values=input_values)
             self.assertEqual(outputs.audio.shape, (2, 1, 32))
             self.assertEqual(outputs.audio_lengths.tolist(), [32, 32])
-            self.assertEqual(outputs.audio_codes.shape, (2, config.num_quantizers, 8))
+            self.assertEqual(outputs.audio_codes.shape, (2, config.quantizer_config.n_codebooks, 8))
 
     def test_feature_extractor_and_auto_model_for_audio_tokenization(self):
         config = get_moss_audio_tokenizer_config()
@@ -149,7 +149,7 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
 
         with torch.no_grad():
             encoded = model.encode(**inputs, return_dict=True)
-            self.assertEqual(encoded.audio_codes.shape, (2, config.num_quantizers, 8))
+            self.assertEqual(encoded.audio_codes.shape, (2, config.quantizer_config.n_codebooks, 8))
             self.assertEqual(encoded.audio_codes_lengths.tolist(), [8, 6])
 
             decoded = model.decode(
@@ -180,18 +180,13 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
 
         self.assertTrue(torch.equal(expected, actual))
 
-    def test_transformer_rms_norm_forward(self):
+    def test_transformer_forward(self):
         transformer_kwargs = {
-            "d_model": 8,
-            "num_heads": 2,
-            "num_layers": 1,
-            "dim_feedforward": 16,
-            "causal": True,
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 1,
+            "intermediate_size": 16,
             "context": 16,
-            "norm": "rms_norm",
-            "positional_embedding": "rope",
-            "hidden_act": "relu",
-            "layer_scale": None,
         }
         transformer = MossAudioTokenizerTransformer(**transformer_kwargs).to(torch_device).eval()
         hidden_states = torch.randn(1, 6, 8, device=torch_device)
@@ -201,14 +196,11 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
 
     def test_transformer_streaming_matches_full_forward(self):
         transformer = MossAudioTokenizerTransformer(
-            d_model=8,
-            num_heads=2,
-            num_layers=1,
-            dim_feedforward=16,
-            causal=True,
+            hidden_size=8,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            intermediate_size=16,
             context=16,
-            positional_embedding="rope",
-            layer_scale=None,
         ).to(torch_device)
         transformer.eval()
 

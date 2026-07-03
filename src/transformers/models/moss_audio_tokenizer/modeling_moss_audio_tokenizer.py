@@ -21,27 +21,18 @@
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from types import SimpleNamespace
-from typing import Optional, cast
+from typing import cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ...activations import ACT2FN
 from ...cache_utils import DynamicSlidingWindowLayer
-from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub, use_kernelized_func
-from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, RopeParameters, dynamic_rope_update
+from ...integrations import use_kernel_func_from_hub, use_kernelized_func
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedAudioTokenizerBase
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring
-from ...utils.generic import maybe_autocast
-from .configuration_moss_audio_tokenizer import (
-    MossAudioTokenizerConfig,
-    MossAudioTokenizerDecoderConfig,
-    MossAudioTokenizerEncoderConfig,
-    MossAudioTokenizerQuantizerConfig,
-)
+from .configuration_moss_audio_tokenizer import MossAudioTokenizerConfig
 
 
 @dataclass
@@ -184,37 +175,6 @@ class StreamingContainer(StreamingModule):
     pass
 
 
-@use_kernel_forward_from_hub("RMSNorm")
-class MossAudioTokenizerRMSNorm(nn.Module):
-    """Root Mean Square Layer Normalization."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float = 1e-5,
-        dtype: torch.dtype | None = None,
-        device=None,
-    ) -> None:
-        """
-        MossAudioTokenizerRMSNorm is equivalent to T5LayerNorm
-        """
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.variance_epsilon = eps
-        if dtype is not None or device is not None:
-            self.weight = nn.Parameter(self.weight.to(device=device, dtype=dtype))
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return self.weight * hidden_states.to(input_dtype)
-
-    def extra_repr(self):
-        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
-
-
 class MossAudioTokenizerLayerScale(nn.Module):
     """Layer scale from Touvron et al. 2021."""
 
@@ -222,130 +182,50 @@ class MossAudioTokenizerLayerScale(nn.Module):
         self,
         channels: int,
         init: float = 1e-4,
-        channel_last: bool = True,
         device=None,
         dtype=None,
     ):
         super().__init__()
-        self.channel_last = channel_last
         self.scale = nn.Parameter(torch.full((channels,), init, requires_grad=True, device=device, dtype=dtype))
 
     def forward(self, x: torch.Tensor):
-        if self.channel_last:
-            return self.scale * x
-        else:
-            return self.scale[:, None] * x
+        return self.scale * x
 
 
 class MossAudioTokenizerRotaryEmbedding(nn.Module):
     """Rotary positional embedding (RoPE)."""
 
-    inv_freq: torch.Tensor  # fix linting for `register_buffer`
+    inv_freq: torch.Tensor
 
-    def __init__(self, max_period: float = 10000.0, head_dim: int = 64, device=None):
+    def __init__(self, head_dim: int = 64, device=None):
         super().__init__()
-        config = SimpleNamespace(
-            max_position_embeddings=2048,
-            rope_parameters=RopeParameters(rope_type="default", rope_theta=max_period),
-            head_dim=head_dim,
-            hidden_size=head_dim,
-            num_attention_heads=1,
-        )
-        self.max_seq_len_cached = config.max_position_embeddings
-        self.original_max_seq_len = config.max_position_embeddings
-
-        self.config = config
-
-        self.rope_type = self.config.rope_parameters["rope_type"]
-        rope_init_fn: Callable = self.compute_default_rope_parameters
-        if self.rope_type != "default":
-            rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
-        inv_freq, self.attention_scaling = rope_init_fn(self.config, device)
-
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
-
-    @staticmethod
-    def compute_default_rope_parameters(
-        config: MossAudioTokenizerConfig | None = None,
-        device: Optional["torch.device"] = None,
-        seq_len: int | None = None,
-    ) -> tuple["torch.Tensor", float]:
-        """
-        Computes the inverse frequencies according to the original RoPE implementation
-        Args:
-            config ([`~transformers.PreTrainedConfig`]):
-                The model configuration.
-            device (`torch.device`):
-                The device to use for initialization of the inverse frequencies.
-            seq_len (`int`, *optional*):
-                The current sequence length. Unused for this type of RoPE.
-        Returns:
-            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
-            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
-        """
-        base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-
-        attention_factor = 1.0  # Unused in this type of RoPE
-
-        # Compute the inverse frequencies
         inv_freq = 1.0 / (
-            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim)
+            10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.int64, device=device).float() / head_dim)
         )
-        return inv_freq, attention_factor
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.attention_scaling = 1.0
 
     @torch.no_grad()
-    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
-    def forward(self, x, position_ids):
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
         position_ids_expanded = position_ids[:, None, :].float()
-
-        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
-        with maybe_autocast(device_type=device_type, enabled=False):  # Force float32
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
-            emb = torch.cat((freqs, freqs), dim=-1)
-            cos = emb.cos() * self.attention_scaling
-            sin = emb.sin() * self.attention_scaling
-
+        freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * self.attention_scaling
+        sin = emb.sin() * self.attention_scaling
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
-
-
-class MossAudioTokenizerActivationGating(nn.Module):
-    """Gating FFN layer with activation."""
-
-    def __init__(self, dim: int, dim_feedforward: int, activation, **factory_kwargs):
-        super().__init__()
-        if dim_feedforward == 4 * dim:
-            hidden = (21 * dim) // 8
-        else:
-            hidden = (2 * dim_feedforward) // 3
-
-        self.linear_in = nn.Linear(dim, 2 * hidden, bias=False, **factory_kwargs)
-        self.linear_out = nn.Linear(hidden, dim, bias=False, **factory_kwargs)
-        self.activation = activation
-
-    def forward(self, x: torch.Tensor):
-        x = self.linear_in(x)
-        B, T, _ = x.shape
-        x = x.view(B, T, 2, -1)
-        x = self.activation(x[..., 0, :]) * x[..., 1, :]
-        x = self.linear_out(x)
-        return x
 
 
 @dataclass
 class MHAState(StreamingState):
-    kv_cache: DynamicSlidingWindowLayer | None
+    kv_cache: DynamicSlidingWindowLayer
     offset: torch.Tensor
-    offset_cpu: int
 
     def reset(self, reset_mask: torch.Tensor):
         super().reset(reset_mask)
         self.offset[:] = torch.where(reset_mask, torch.zeros_like(self.offset), self.offset)
         if self.kv_cache is not None:
             self.kv_cache.reset()
-        self.offset_cpu = 0
 
 
 def rotate_half(x):
@@ -418,35 +298,6 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
-def apply_weights_per_step(
-    modules: nn.ModuleList,
-    schedule: list[int] | None,
-    x: torch.Tensor,
-    offset: int | None,
-) -> torch.Tensor:
-    """Apply different weights for each time step."""
-    if len(modules) == 1:
-        return modules[0](x)
-
-    if offset is None:
-        raise ValueError("offset must be provided when using per-step weights (len(modules) > 1).")
-    ys = []
-    B, T, C = x.shape
-    for t in range(T):
-        module_index = t + offset
-        if schedule is not None:
-            if module_index >= len(schedule) or module_index < 0:
-                raise ValueError(
-                    f"weights_per_step_schedule is too short for module_index={module_index} (len={len(schedule)})."
-                )
-            module_index = schedule[module_index]
-        if module_index >= len(modules) or module_index < 0:
-            raise ValueError(f"module_index={module_index} out of range for len(modules)={len(modules)}.")
-        y = modules[module_index](x[:, t : t + 1])
-        ys.append(y)
-    return torch.cat(ys, 1)
-
-
 @use_kernelized_func(apply_rotary_pos_emb)
 class MossAudioTokenizerAttention(nn.Module):
     """Multi-head attention with streaming support."""
@@ -455,13 +306,10 @@ class MossAudioTokenizerAttention(nn.Module):
 
     def __init__(
         self,
-        embed_dim: int,
-        num_heads: int,
-        causal: bool = False,
-        context: int | None = None,
-        rope: MossAudioTokenizerRotaryEmbedding | None = None,
-        weights_per_step: int = 0,
-        weights_per_step_schedule: list[int] | None = None,
+        hidden_size: int,
+        num_attention_heads: int,
+        context: int,
+        rope: MossAudioTokenizerRotaryEmbedding,
         device=None,
         dtype=None,
     ):
@@ -470,62 +318,44 @@ class MossAudioTokenizerAttention(nn.Module):
         self._streaming_detached: bool = False
         factory_kwargs = {"device": device, "dtype": dtype}
 
-        if embed_dim % num_heads != 0:
+        if hidden_size % num_attention_heads != 0:
             raise ValueError(
-                f"embed_dim must be divisible by num_heads, got embed_dim={embed_dim}, num_heads={num_heads}"
+                "hidden_size must be divisible by num_attention_heads, "
+                f"got hidden_size={hidden_size}, num_attention_heads={num_attention_heads}"
             )
 
-        self.embed_dim = embed_dim
-        self.causal = causal
-        self.is_causal = causal
+        self.hidden_size = hidden_size
         self.context = context
         self.rope = rope
-        self.num_heads = num_heads
-        self.num_key_value_heads = num_heads
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_attention_heads
         self.num_key_value_groups = 1
-        self.head_dim = embed_dim // num_heads
+        self.head_dim = hidden_size // num_attention_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = 0.0
         self._attn_implementation = "sdpa"
-        self.weights_per_step = weights_per_step
-        self.weights_per_step_schedule = weights_per_step_schedule
 
-        out_dim = 3 * embed_dim
-        mult = 1
-        if weights_per_step:
-            mult = max(weights_per_step_schedule) + 1 if weights_per_step_schedule else weights_per_step
-        self.mult = mult
-
-        self.out_projs = nn.ModuleList(
-            [nn.Linear(embed_dim, embed_dim, bias=False, **factory_kwargs) for _ in range(mult)]
-        )
-        self.in_projs = nn.ModuleList(
-            [nn.Linear(embed_dim, out_dim, bias=False, **factory_kwargs) for _ in range(mult)]
-        )
+        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False, **factory_kwargs)
+        self.in_proj = nn.Linear(hidden_size, 3 * hidden_size, bias=False, **factory_kwargs)
 
         self._register_load_state_dict_pre_hook(self._load_hook, with_module=True)
 
-    def forward(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         state = cast(MHAState | None, self._streaming_state)
         B, T = query.shape[:2]
 
         if state is None:
             offset = torch.zeros(B, device=query.device, dtype=torch.long)
-            offset_cpu = 0
         else:
             offset = state.offset
-            offset_cpu = state.offset_cpu
 
-        projected = apply_weights_per_step(self.in_projs, self.weights_per_step_schedule, query, offset_cpu)
-        projected = projected.reshape(B, T, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        projected = self.in_proj(query)
+        projected = projected.reshape(B, T, 3, self.num_attention_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = projected[0], projected[1], projected[2]
 
-        if self.rope:
-            position_ids = offset.view(B, 1) + torch.arange(T, device=query.device).view(1, -1)
-            cos, sin = self.rope(q, position_ids)
-            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        position_ids = offset.view(B, 1) + torch.arange(T, device=query.device).view(1, -1)
+        cos, sin = self.rope(q, position_ids)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         k, v, pos_k = self._complete_kv(k, v, offset)
         attention_mask = self._prepare_attention_mask(q, pos_k, offset)
@@ -542,49 +372,31 @@ class MossAudioTokenizerAttention(nn.Module):
             scaling=self.scaling,
             is_causal=False,
         )
-        x = x.reshape(B, T, self.embed_dim)
-        x = apply_weights_per_step(self.out_projs, self.weights_per_step_schedule, x, offset_cpu)
+        x = x.reshape(B, T, self.hidden_size)
+        x = self.out_proj(x)
 
         if state is not None:
             state.offset[:] = torch.where(state.exec_mask, state.offset + T, state.offset)
-            state.offset_cpu += T
         return x
 
     @staticmethod
     def _load_hook(module, state_dict, prefix, *_):
-        mappings = {
-            "in_proj_weight": "in_projs.{i}.weight",
-            "in_proj.weight": "in_projs.{i}.weight",
-            "out_proj.weight": "out_projs.{i}.weight",
-        }
-        mult = module.mult
         for suffix in ["", "_scb"]:
-            for source, target in mappings.items():
-                this_source = prefix + source + suffix
-                if this_source in state_dict:
-                    weight = state_dict[this_source]
-                    _, *OD = weight.shape
-                    weight = weight.view(mult, -1, *OD)
-                    for i in range(mult):
-                        state_dict[prefix + target.format(i=i) + suffix] = weight[i]
-                    state_dict.pop(this_source)
+            source = prefix + "in_proj_weight" + suffix
+            target = prefix + "in_proj.weight" + suffix
+            if source in state_dict:
+                state_dict[target] = state_dict.pop(source)
 
     def _init_streaming_state(self, batch_size: int) -> MHAState:
-        in_proj = cast(nn.Linear, self.in_projs[0])
+        in_proj = cast(nn.Linear, self.in_proj)
         device = cast(torch.device, in_proj.weight.device)
 
-        if self.context is None:
-            capacity = self.weights_per_step if self.weights_per_step else 1024
-        else:
-            capacity = self.context
-
-        kv_cache = DynamicSlidingWindowLayer(sliding_window=capacity)
+        kv_cache = DynamicSlidingWindowLayer(sliding_window=self.context)
         return MHAState(
             batch_size,
             cast(torch.device, device),
             kv_cache,
             offset=torch.zeros(batch_size, device=cast(torch.device, device), dtype=torch.long),
-            offset_cpu=0,
         )
 
     def _complete_kv(
@@ -592,10 +404,6 @@ class MossAudioTokenizerAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         state = cast(MHAState | None, self._streaming_state)
         if state is None:
-            batch_size, _, sequence_length, _ = k.shape
-            positions = torch.arange(sequence_length, device=k.device, dtype=torch.long)
-            return k, v, positions.expand(batch_size, -1)
-        if state.kv_cache is None:
             batch_size, _, sequence_length, _ = k.shape
             positions = torch.arange(sequence_length, device=k.device, dtype=torch.long)
             return k, v, positions.expand(batch_size, -1)
@@ -614,56 +422,17 @@ class MossAudioTokenizerAttention(nn.Module):
         key_positions: torch.Tensor,
         offset: torch.Tensor,
     ) -> torch.Tensor | None:
-        if not self.causal:
-            return None
-
         _, _, query_length, _ = query_states.shape
         query_positions = offset.view(-1, 1, 1) + torch.arange(
             query_length, device=query_states.device, dtype=torch.long
         ).view(1, -1, 1)
         key_positions = key_positions[:, None, :]
         delta = query_positions - key_positions
-        allowed = (key_positions >= 0) & (delta >= 0)
-        if self.context is not None:
-            allowed = allowed & (delta < self.context)
+        allowed = (key_positions >= 0) & (delta >= 0) & (delta < self.context)
 
         attention_mask = torch.zeros(allowed.shape, device=query_states.device, dtype=query_states.dtype)
         attention_mask = attention_mask.masked_fill(~allowed, torch.finfo(query_states.dtype).min)
         return attention_mask[:, None, :, :]
-
-
-@dataclass
-class LayerState(StreamingState):
-    offset_cpu: int = 0
-
-    def reset(self, reset_mask: torch.Tensor):
-        super().reset(reset_mask)
-        self.offset_cpu = 0
-
-
-def create_norm_fn(norm_type: str, dim: int, **kwargs) -> nn.Module:
-    """Create normalization module."""
-    if norm_type == "layer_norm":
-        return nn.LayerNorm(dim, eps=1e-5, **kwargs)
-    elif norm_type in {"rms_norm"}:
-        return MossAudioTokenizerRMSNorm(dim, eps=1e-5, **kwargs)
-    elif norm_type in {"rms_norm_f32"}:
-        kwargs.pop("dtype", None)
-        return MossAudioTokenizerRMSNorm(dim, eps=1e-8, dtype=torch.float, **kwargs)
-    else:
-        raise ValueError(f"Unknown norm type: {norm_type}")
-
-
-def _get_activation(name: str):
-    if name == "identity":
-        return nn.Identity()
-    if name in ACT2FN:
-        return ACT2FN[name]
-    raise ValueError(f"Unknown activation {name}")
-
-
-def make_gating(name: str, dim: int, dim_feedforward: int, **factory_kwargs) -> nn.Module:
-    return MossAudioTokenizerActivationGating(dim, dim_feedforward, _get_activation(name), **factory_kwargs)
 
 
 class MossAudioTokenizerTransformerLayer(StreamingModule):
@@ -671,18 +440,12 @@ class MossAudioTokenizerTransformerLayer(StreamingModule):
 
     def __init__(
         self,
-        d_model: int,
-        num_heads: int,
-        dim_feedforward: int = 2048,
-        causal: bool = False,
-        context: int | None = None,
-        rope: MossAudioTokenizerRotaryEmbedding | None = None,
-        norm: str = "layer_norm",
-        layer_scale: float | None = None,
-        gating: str = "none",
-        weights_per_step: int = 0,
-        weights_per_step_schedule: list[int] | None = None,
-        hidden_act: str = "gelu",
+        hidden_size: int,
+        num_attention_heads: int,
+        context: int,
+        rope: MossAudioTokenizerRotaryEmbedding,
+        intermediate_size: int = 2048,
+        layer_scale_init_value: float = 0.01,
         device=None,
         dtype=None,
     ):
@@ -690,117 +453,41 @@ class MossAudioTokenizerTransformerLayer(StreamingModule):
         factory_kwargs = {"device": device, "dtype": dtype}
 
         self.self_attn = MossAudioTokenizerAttention(
-            embed_dim=d_model,
-            num_heads=num_heads,
-            causal=causal,
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
             context=context,
             rope=rope,
-            weights_per_step=weights_per_step,
-            weights_per_step_schedule=weights_per_step_schedule,
             **factory_kwargs,
         )
-        self.norm1 = create_norm_fn(norm, d_model, **factory_kwargs)
-        self.norm2 = create_norm_fn(norm, d_model, **factory_kwargs)
+        self.norm1 = nn.LayerNorm(hidden_size, eps=1e-5, **factory_kwargs)
+        self.norm2 = nn.LayerNorm(hidden_size, eps=1e-5, **factory_kwargs)
 
-        self.weights_per_step = weights_per_step
-        self.weights_per_step_schedule = weights_per_step_schedule
-        self.gating: nn.Module | nn.ModuleList | None = None
-        self.linear1: nn.Module | None = None
-        self.linear2: nn.Module | None = None
-        self.activation = _get_activation(hidden_act)
+        self.linear1 = nn.Linear(hidden_size, intermediate_size, bias=False, **factory_kwargs)
+        self.linear2 = nn.Linear(intermediate_size, hidden_size, bias=False, **factory_kwargs)
 
-        num_weights = 1
-        if weights_per_step:
-            num_weights = max(weights_per_step_schedule) + 1 if weights_per_step_schedule else weights_per_step
-
-        if gating == "none":
-            self.linear1 = nn.Linear(d_model, dim_feedforward, bias=False, **factory_kwargs)
-            self.linear2 = nn.Linear(dim_feedforward, d_model, bias=False, **factory_kwargs)
-        else:
-            if weights_per_step:
-                dim_ff_list = [dim_feedforward] * num_weights if isinstance(dim_feedforward, int) else dim_feedforward
-                self.gating = nn.ModuleList(
-                    [make_gating(gating, d_model, dim, **factory_kwargs) for dim in dim_ff_list]
-                )
-            else:
-                self.gating = make_gating(gating, d_model, dim_feedforward, **factory_kwargs)
-
-        if layer_scale is None:
-            self.layer_scale_1 = nn.Identity()
-            self.layer_scale_2 = nn.Identity()
-        else:
-            self.layer_scale_1 = MossAudioTokenizerLayerScale(
-                channels=d_model, init=layer_scale, channel_last=True, **cast(dict[str, object], factory_kwargs)
-            )
-            self.layer_scale_2 = MossAudioTokenizerLayerScale(
-                channels=d_model, init=layer_scale, channel_last=True, **cast(dict[str, object], factory_kwargs)
-            )
-
-    def _init_streaming_state(self, batch_size: int) -> LayerState:
-        device = next(iter(self.parameters())).device
-        return LayerState(batch_size, device, offset_cpu=0)
+        self.layer_scale_1 = MossAudioTokenizerLayerScale(
+            channels=hidden_size, init=layer_scale_init_value, **cast(dict[str, object], factory_kwargs)
+        )
+        self.layer_scale_2 = MossAudioTokenizerLayerScale(
+            channels=hidden_size, init=layer_scale_init_value, **cast(dict[str, object], factory_kwargs)
+        )
 
     def _ff_block(self, x: torch.Tensor) -> torch.Tensor:
-        state = self._streaming_state
-        offset = state.offset_cpu if isinstance(state, LayerState) else 0
-
         x_orig = x
         x = self.norm2(x)
-
-        if self.gating is None:
-            assert self.linear1 is not None
-            assert self.linear2 is not None
-            update = self.linear2(self.activation(self.linear1(x)))
-        else:
-            if self.weights_per_step:
-                assert isinstance(self.gating, nn.ModuleList)
-                update = apply_weights_per_step(self.gating, self.weights_per_step_schedule, x, offset)
-            else:
-                update = self.gating(x)
+        update = self.linear2(F.gelu(self.linear1(x)))
         return x_orig.to(update) + self.layer_scale_2(update)
 
     def _sa_block(self, x: torch.Tensor):
         x_orig = x
         x = self.norm1(x)
-        update = self.self_attn(x, x, x)
+        update = self.self_attn(x)
         return x_orig.to(update) + self.layer_scale_1(update)
 
     def forward(self, x: torch.Tensor):
         x = self._sa_block(x)
         x = self._ff_block(x)
-        state = self._streaming_state
-        if state is not None:
-            assert isinstance(state, LayerState)
-            state.offset_cpu += x.shape[1]
         return x
-
-
-@dataclass
-class TransformerState(StreamingState):
-    offsets: torch.Tensor
-
-    def reset(self, reset_mask: torch.Tensor):
-        super().reset(reset_mask)
-        self.offsets[:] = torch.where(reset_mask, torch.zeros_like(self.offsets), self.offsets)
-
-
-def create_sin_embedding(
-    positions: torch.Tensor,
-    dim: int,
-    max_period: float = 10000,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Create sinusoidal positional embedding with shape [B, T, C]."""
-    if dim % 2 != 0:
-        raise ValueError(f"Sinusoidal embedding requires even dim, got dim={dim}")
-    half_dim = dim // 2
-    if half_dim <= 1:
-        raise ValueError(f"Sinusoidal embedding requires dim >= 4, got dim={dim}")
-    positions = positions.to(dtype)
-    adim = torch.arange(half_dim, device=positions.device, dtype=dtype).view(1, 1, -1)
-    max_period_tensor = torch.full([], max_period, device=positions.device, dtype=dtype)
-    phase = positions / (max_period_tensor ** (adim / (half_dim - 1)))
-    return torch.cat([torch.cos(phase), torch.sin(phase)], dim=-1)
 
 
 class MossAudioTokenizerTransformer(StreamingModule):
@@ -808,39 +495,31 @@ class MossAudioTokenizerTransformer(StreamingModule):
 
     def __init__(
         self,
-        d_model: int,
-        num_heads: int,
-        num_layers: int,
-        dim_feedforward: int = 2048,
-        causal: bool = False,
-        context: int | None = None,
-        positional_embedding: str = "sin",
-        max_period: float = 10_000,
-        positional_scale: float = 1.0,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_hidden_layers: int,
+        context: int,
+        intermediate_size: int = 2048,
         device=None,
         dtype=None,
         **kwargs,
     ):
         super().__init__()
-        if d_model % num_heads != 0:
-            raise ValueError(f"d_model must be divisible by num_heads, got d_model={d_model}, num_heads={num_heads}")
+        if hidden_size % num_attention_heads != 0:
+            raise ValueError(
+                "hidden_size must be divisible by num_attention_heads, "
+                f"got hidden_size={hidden_size}, num_attention_heads={num_attention_heads}"
+            )
 
-        self.positional_embedding = positional_embedding
-        self.max_period = max_period
-        self.positional_scale = positional_scale
-
-        self.rope: MossAudioTokenizerRotaryEmbedding | None = None
-        if positional_embedding in {"rope", "sin_rope"}:
-            self.rope = MossAudioTokenizerRotaryEmbedding(max_period=max_period, head_dim=d_model // num_heads)
+        self.rope = MossAudioTokenizerRotaryEmbedding(head_dim=hidden_size // num_attention_heads, device=device)
 
         self.layers = nn.ModuleList()
-        for _ in range(num_layers):
+        for _ in range(num_hidden_layers):
             self.layers.append(
                 MossAudioTokenizerTransformerLayer(
-                    d_model=d_model,
-                    num_heads=num_heads,
-                    dim_feedforward=dim_feedforward,
-                    causal=causal,
+                    hidden_size=hidden_size,
+                    num_attention_heads=num_attention_heads,
+                    intermediate_size=intermediate_size,
                     context=context,
                     rope=self.rope,
                     device=device,
@@ -849,39 +528,9 @@ class MossAudioTokenizerTransformer(StreamingModule):
                 )
             )
 
-    def _init_streaming_state(self, batch_size: int) -> TransformerState:
-        device = next(self.parameters()).device
-        return TransformerState(
-            batch_size,
-            device,
-            offsets=torch.zeros(batch_size, device=device, dtype=torch.long),
-        )
-
     def forward(self, x: torch.Tensor, *args, **kwargs):
-        B, T, C = x.shape
-        state = self._streaming_state
-        offsets = (
-            torch.zeros(1, dtype=torch.long, device=x.device)
-            if state is None
-            else (
-                state.offsets
-                if isinstance(state, TransformerState)
-                else torch.zeros(1, dtype=torch.long, device=x.device)
-            )
-        )
-
-        if self.positional_embedding in {"sin", "sin_rope"}:
-            positions = torch.arange(T, device=x.device).view(1, -1, 1)
-            positions = positions + offsets.view(-1, 1, 1)
-            pos_emb = create_sin_embedding(positions, C, max_period=self.max_period, dtype=x.dtype)
-            x = x + self.positional_scale * pos_emb
-
         for layer in self.layers:
             x = layer(x, *args, **kwargs)
-
-        if state is not None:
-            assert isinstance(state, TransformerState)
-            state.offsets[:] = torch.where(state.exec_mask, state.offsets + T, state.offsets)
         return x
 
 
@@ -890,27 +539,26 @@ class MossAudioTokenizerProjectedTransformer(StreamingContainer):
 
     def __init__(
         self,
-        input_dimension: int,
-        output_dimension: int,
-        d_model: int,
-        *,
-        conv_layout: bool = False,
-        module_type: str,
+        input_hidden_size: int,
+        output_hidden_size: int,
+        hidden_size: int,
         **kwargs,
     ):
         super().__init__()
-        self.module_type = module_type
-        self.downsample_ratio: int = 1
-        self.input_dimension = input_dimension
-        self.output_dimension = output_dimension
+        self.sampling_ratio: int = 1
+        self.input_hidden_size = input_hidden_size
+        self.output_hidden_size = output_hidden_size
 
         self.input_proj = (
-            nn.Linear(input_dimension, d_model, bias=False) if d_model != input_dimension else nn.Identity()
+            nn.Linear(input_hidden_size, hidden_size, bias=False)
+            if hidden_size != input_hidden_size
+            else nn.Identity()
         )
-        self.transformer = MossAudioTokenizerTransformer(d_model=d_model, **kwargs)
-        self.conv_layout = conv_layout
+        self.transformer = MossAudioTokenizerTransformer(hidden_size=hidden_size, **kwargs)
         self.output_proj = (
-            nn.Linear(d_model, output_dimension, bias=False) if d_model != output_dimension else nn.Identity()
+            nn.Linear(hidden_size, output_hidden_size, bias=False)
+            if hidden_size != output_hidden_size
+            else nn.Identity()
         )
 
     def forward(self, x, input_lengths, *args, **kwargs):
@@ -923,26 +571,24 @@ class MossAudioTokenizerProjectedTransformer(StreamingContainer):
 class MossAudioTokenizerPatchedPretransform(nn.Module):
     """Patching module for downsampling/upsampling."""
 
-    def __init__(self, patch_size: int, is_downsample: bool, module_type: str, **kwargs):
+    def __init__(self, sampling_ratio: int, is_downsample: bool):
         super().__init__()
-        self.patch_size = patch_size
-        self.downsample_ratio: int = patch_size
+        self.sampling_ratio = sampling_ratio
         self.is_downsample = is_downsample
-        self.module_type = module_type
 
     def encode(self, x, input_lengths):
         b, d, _ = x.shape
-        h = self.patch_size
+        h = self.sampling_ratio
         x = x.reshape(b, d, -1, h).permute(0, 1, 3, 2).reshape(b, d * h, -1)
-        output_lengths = torch.div(input_lengths + self.patch_size - 1, self.patch_size, rounding_mode="floor")
+        output_lengths = torch.div(input_lengths + self.sampling_ratio - 1, self.sampling_ratio, rounding_mode="floor")
         return x, output_lengths
 
     def decode(self, x, input_lengths):
         b, dh, l = x.shape
-        h = self.patch_size
+        h = self.sampling_ratio
         d = dh // h
         x = x.reshape(b, d, h, l).permute(0, 1, 3, 2).reshape(b, d, l * h)
-        output_lengths = input_lengths * self.patch_size
+        output_lengths = input_lengths * self.sampling_ratio
         return x, output_lengths
 
     def forward(self, x, input_lengths):
@@ -957,22 +603,17 @@ class MossAudioTokenizerLFQ(nn.Module):
 
     def __init__(
         self,
-        input_dim: int,
+        hidden_size: int,
         codebook_size: int,
         codebook_dim: int,
-        **kwargs,
     ):
         super().__init__()
-        self.input_dim = input_dim
+        self.hidden_size = hidden_size
         self.codebook_size = codebook_size
         self.codebook_dim = codebook_dim
 
-        if self.input_dim != self.codebook_dim:
-            self.in_proj = nn.Conv1d(self.input_dim, self.codebook_dim, kernel_size=1)
-            self.out_proj = nn.Conv1d(self.codebook_dim, self.input_dim, kernel_size=1)
-        else:
-            self.in_proj = nn.Identity()
-            self.out_proj = nn.Identity()
+        self.in_proj = nn.Conv1d(self.hidden_size, self.codebook_dim, kernel_size=1)
+        self.out_proj = nn.Conv1d(self.codebook_dim, self.hidden_size, kernel_size=1)
 
         self.codebook = nn.Embedding(codebook_size, codebook_dim)
 
@@ -1021,40 +662,32 @@ class MossAudioTokenizerResidualLFQ(nn.Module):
 
     def __init__(
         self,
-        input_dim: int = 1024,
-        rvq_dim: int | None = None,
-        output_dim: int | None = None,
-        num_quantizers: int = 32,
+        input_hidden_size: int = 768,
+        hidden_size: int = 512,
+        output_hidden_size: int = 768,
+        n_codebooks: int = 32,
         codebook_size: int = 1024,
         codebook_dim: int = 8,
-        **kwargs,
     ):
         super().__init__()
-        self.input_dim = input_dim
-        self.rvq_dim = rvq_dim or input_dim
-        self.output_dim = output_dim or input_dim
-        self.num_quantizers = num_quantizers
+        self.input_hidden_size = input_hidden_size
+        self.hidden_size = hidden_size
+        self.output_hidden_size = output_hidden_size
+        self.n_codebooks = n_codebooks
         self.codebook_size = codebook_size
         self.codebook_dim = codebook_dim
 
-        self.input_proj = (
-            nn.Conv1d(input_dim, self.rvq_dim, kernel_size=1) if input_dim != self.rvq_dim else nn.Identity()
-        )
-        self.output_proj = (
-            nn.Conv1d(self.rvq_dim, self.output_dim, kernel_size=1)
-            if self.rvq_dim != self.output_dim
-            else nn.Identity()
-        )
+        self.input_proj = nn.Conv1d(input_hidden_size, self.hidden_size, kernel_size=1)
+        self.output_proj = nn.Conv1d(self.hidden_size, self.output_hidden_size, kernel_size=1)
 
         self.quantizers = nn.ModuleList(
             [
                 MossAudioTokenizerLFQ(
-                    input_dim=self.rvq_dim,
+                    hidden_size=self.hidden_size,
                     codebook_size=codebook_size,
                     codebook_dim=codebook_dim,
-                    **kwargs,
                 )
-                for _ in range(num_quantizers)
+                for _ in range(n_codebooks)
             ]
         )
 
@@ -1063,7 +696,7 @@ class MossAudioTokenizerResidualLFQ(nn.Module):
         self,
         z: torch.Tensor,
         input_length: torch.Tensor,
-        n_quantizers: int | None = None,
+        num_quantizers: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Inference quantization."""
         z = self.input_proj(z).float()
@@ -1075,9 +708,9 @@ class MossAudioTokenizerResidualLFQ(nn.Module):
         residual = z.clone().float()
         all_indices = []
 
-        n_quantizers = n_quantizers or self.num_quantizers
+        num_quantizers = num_quantizers or self.n_codebooks
         for i, quantizer in enumerate(self.quantizers):
-            if i >= n_quantizers:
+            if i >= num_quantizers:
                 break
 
             masked_residual = residual * mask.unsqueeze(1)
@@ -1098,7 +731,7 @@ class MossAudioTokenizerResidualLFQ(nn.Module):
 
     def decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
         nq, B, T = codes.shape
-        emb = torch.zeros(B, self.rvq_dim, T, device=codes.device, dtype=torch.float32)
+        emb = torch.zeros(B, self.hidden_size, T, device=codes.device, dtype=torch.float32)
         for i, quantizer in enumerate(self.quantizers[:nq]):
             quantizer = cast(MossAudioTokenizerLFQ, quantizer)
             emb += quantizer.decode_code(codes[i]).float()
@@ -1135,61 +768,6 @@ class MossAudioTokenizerPreTrainedModel(PreTrainedAudioTokenizerBase):
                 nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
 
 
-def _quantizer_config_to_kwargs(config: MossAudioTokenizerQuantizerConfig) -> dict[str, int | str]:
-    return {
-        "input_dim": config.input_dim,
-        "rvq_dim": config.rvq_dim,
-        "output_dim": config.output_dim,
-        "num_quantizers": config.num_quantizers,
-        "codebook_size": config.codebook_size,
-        "codebook_dim": config.codebook_dim,
-    }
-
-
-def _backbone_config_to_module_configs(
-    config: MossAudioTokenizerEncoderConfig | MossAudioTokenizerDecoderConfig,
-) -> list[dict[str, int | float | str | bool | None]]:
-    def transformer_module_kwargs(index: int) -> dict[str, int | float | str | bool | None]:
-        return {
-            "module_type": "Transformer",
-            "input_dimension": config.input_dimensions[index],
-            "output_dimension": config.output_dimensions[index],
-            "d_model": config.d_models[index],
-            "num_heads": config.num_heads[index],
-            "num_layers": config.num_layers[index],
-            "dim_feedforward": config.dim_feedforward[index],
-            "causal": config.causal[index],
-            "norm": config.norm[index],
-            "positional_embedding": config.positional_embedding[index],
-            "max_period": config.max_period[index],
-            "hidden_act": config.hidden_act[index],
-            "gating": config.gating[index],
-            "layer_scale": config.layer_scale[index],
-            "conv_layout": config.conv_layout[index],
-        }
-
-    def patch_module_kwargs(index: int) -> dict[str, int | str]:
-        return {"module_type": "PatchedPretransform", "patch_size": config.patch_sizes[index]}
-
-    module_configs = []
-    num_patch_stages = len(config.patch_sizes)
-    num_transformer_stages = len(config.input_dimensions)
-
-    for index in range(max(num_patch_stages, num_transformer_stages)):
-        if config.transformer_first:
-            if index < num_transformer_stages:
-                module_configs.append(transformer_module_kwargs(index))
-            if index < num_patch_stages:
-                module_configs.append(patch_module_kwargs(index))
-        else:
-            if index < num_patch_stages:
-                module_configs.append(patch_module_kwargs(index))
-            if index < num_transformer_stages:
-                module_configs.append(transformer_module_kwargs(index))
-
-    return module_configs
-
-
 @auto_docstring(
     custom_intro="""
     The MossAudioTokenizer neural audio codec model for audio tokenization and synthesis.
@@ -1208,37 +786,90 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
 
         current_frame_rate: float = float(self.config.sampling_rate)
         self.encoder = nn.ModuleList()
+        encoder_config = config.encoder_config
+        num_encoder_patch_stages = len(encoder_config.downsampling_ratios)
+        num_encoder_transformer_stages = len(encoder_config.input_hidden_sizes)
 
-        for encoder_kwargs_i in _backbone_config_to_module_configs(config.encoder_config):
-            encoder_kwargs_i = dict(encoder_kwargs_i)  # Make a copy
-            if encoder_kwargs_i["module_type"] == "PatchedPretransform":
-                self.encoder.append(MossAudioTokenizerPatchedPretransform(**encoder_kwargs_i, is_downsample=True))
-            elif encoder_kwargs_i["module_type"] == "Transformer":
+        for index in range(max(num_encoder_patch_stages, num_encoder_transformer_stages)):
+            if not encoder_config.transformer_first and index < num_encoder_patch_stages:
+                self.encoder.append(
+                    MossAudioTokenizerPatchedPretransform(
+                        sampling_ratio=encoder_config.downsampling_ratios[index],
+                        is_downsample=True,
+                    )
+                )
+                current_frame_rate /= self.encoder[-1].sampling_ratio
+
+            if index < num_encoder_transformer_stages:
                 self.encoder.append(
                     MossAudioTokenizerProjectedTransformer(
-                        **encoder_kwargs_i,
-                        context=int(current_frame_rate * self.config.causal_transformer_context_duration),
+                        input_hidden_size=encoder_config.input_hidden_sizes[index],
+                        output_hidden_size=encoder_config.output_hidden_sizes[index],
+                        hidden_size=encoder_config.hidden_sizes[index],
+                        num_attention_heads=encoder_config.num_attention_heads[index],
+                        num_hidden_layers=encoder_config.num_hidden_layers[index],
+                        intermediate_size=encoder_config.intermediate_sizes[index],
+                        layer_scale_init_value=encoder_config.layer_scale_init_value,
+                        context=int(current_frame_rate * self.config.sliding_window_duration),
                     )
                 )
-            current_frame_rate /= self.encoder[-1].downsample_ratio
 
-        quantizer_kwargs = _quantizer_config_to_kwargs(config.quantizer_config)
-        self.quantizer = MossAudioTokenizerResidualLFQ(**quantizer_kwargs)
+            if encoder_config.transformer_first and index < num_encoder_patch_stages:
+                self.encoder.append(
+                    MossAudioTokenizerPatchedPretransform(
+                        sampling_ratio=encoder_config.downsampling_ratios[index],
+                        is_downsample=True,
+                    )
+                )
+                current_frame_rate /= self.encoder[-1].sampling_ratio
+
+        quantizer_config = config.quantizer_config
+        self.quantizer = MossAudioTokenizerResidualLFQ(
+            input_hidden_size=quantizer_config.input_hidden_size,
+            hidden_size=quantizer_config.hidden_size,
+            output_hidden_size=quantizer_config.output_hidden_size,
+            n_codebooks=quantizer_config.n_codebooks,
+            codebook_size=quantizer_config.codebook_size,
+            codebook_dim=quantizer_config.codebook_dim,
+        )
 
         self.decoder = nn.ModuleList()
+        decoder_config = config.decoder_config
+        num_decoder_patch_stages = len(decoder_config.upsampling_ratios)
+        num_decoder_transformer_stages = len(decoder_config.input_hidden_sizes)
 
-        for decoder_kwargs_i in _backbone_config_to_module_configs(config.decoder_config):
-            decoder_kwargs_i = dict(decoder_kwargs_i)
-            if decoder_kwargs_i["module_type"] == "PatchedPretransform":
-                self.decoder.append(MossAudioTokenizerPatchedPretransform(**decoder_kwargs_i, is_downsample=False))
-            elif decoder_kwargs_i["module_type"] == "Transformer":
+        for index in range(max(num_decoder_patch_stages, num_decoder_transformer_stages)):
+            if not decoder_config.transformer_first and index < num_decoder_patch_stages:
                 self.decoder.append(
-                    MossAudioTokenizerProjectedTransformer(
-                        **decoder_kwargs_i,
-                        context=int(current_frame_rate * self.config.causal_transformer_context_duration),
+                    MossAudioTokenizerPatchedPretransform(
+                        sampling_ratio=decoder_config.upsampling_ratios[index],
+                        is_downsample=False,
                     )
                 )
-            current_frame_rate *= self.decoder[-1].downsample_ratio
+                current_frame_rate *= self.decoder[-1].sampling_ratio
+
+            if index < num_decoder_transformer_stages:
+                self.decoder.append(
+                    MossAudioTokenizerProjectedTransformer(
+                        input_hidden_size=decoder_config.input_hidden_sizes[index],
+                        output_hidden_size=decoder_config.output_hidden_sizes[index],
+                        hidden_size=decoder_config.hidden_sizes[index],
+                        num_attention_heads=decoder_config.num_attention_heads[index],
+                        num_hidden_layers=decoder_config.num_hidden_layers[index],
+                        intermediate_size=decoder_config.intermediate_sizes[index],
+                        layer_scale_init_value=decoder_config.layer_scale_init_value,
+                        context=int(current_frame_rate * self.config.sliding_window_duration),
+                    )
+                )
+
+            if decoder_config.transformer_first and index < num_decoder_patch_stages:
+                self.decoder.append(
+                    MossAudioTokenizerPatchedPretransform(
+                        sampling_ratio=decoder_config.upsampling_ratios[index],
+                        is_downsample=False,
+                    )
+                )
+                current_frame_rate *= self.decoder[-1].sampling_ratio
 
         self.post_init()
 
@@ -1274,7 +905,7 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         self,
         input_values: torch.Tensor,
         input_lengths: torch.Tensor | None = None,
-        n_quantizers: int | None = None,
+        num_quantizers: int | None = None,
     ) -> MossAudioTokenizerEncoderOutput:
         """Tokenize audio waveform into discrete tokens."""
         # Handle input shape
@@ -1287,9 +918,9 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         if input_lengths is None:
             input_lengths = torch.full((B,), T, device=device, dtype=torch.long)
 
-        if T % self.config.downsample_rate != 0:
+        if T % self.config.hop_length != 0:
             raise ValueError(
-                "`input_values` length must be a multiple of `config.downsample_rate`. "
+                "`input_values` length must be a multiple of `config.hop_length`. "
                 "Use `MossAudioTokenizerFeatureExtractor` to prepare and pad audio inputs."
             )
 
@@ -1298,7 +929,7 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             e, e_lengths = encoder_module(e, e_lengths)
 
         quantizer = cast(MossAudioTokenizerResidualLFQ, self.quantizer)
-        _, audio_codes, audio_codes_lengths = quantizer(e, e_lengths, n_quantizers)
+        _, audio_codes, audio_codes_lengths = quantizer(e, e_lengths, num_quantizers)
 
         return MossAudioTokenizerEncoderOutput(
             audio_codes=audio_codes.transpose(0, 1).contiguous(),
@@ -1348,8 +979,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             If provided, encode the input waveform in successive chunks of `chunk_duration` seconds while keeping a
             streaming KV cache for the causal transformers.
 
-            `chunk_duration` must be <= `config.causal_transformer_context_duration`, and
-            `chunk_duration * config.sampling_rate` must be divisible by `config.downsample_rate`.
+            `chunk_duration` must be <= `config.sliding_window_duration`, and
+            `chunk_duration * config.sampling_rate` must be divisible by `config.hop_length`.
 
         Returns:
             `MossAudioTokenizerEncoderOutput` or tuple containing audio codes and lengths.
@@ -1373,10 +1004,10 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         else:
             if chunk_duration <= 0:
                 raise ValueError("`chunk_duration` must be > 0 when provided.")
-            if chunk_duration > self.config.causal_transformer_context_duration:
+            if chunk_duration > self.config.sliding_window_duration:
                 raise ValueError(
-                    "`chunk_duration` must be <= `config.causal_transformer_context_duration` "
-                    f"({self.config.causal_transformer_context_duration}), got {chunk_duration}."
+                    "`chunk_duration` must be <= `config.sliding_window_duration` "
+                    f"({self.config.sliding_window_duration}), got {chunk_duration}."
                 )
             if B != 1:
                 raise ValueError("Streaming encode via `chunk_duration` currently only supports batch_size=1.")
@@ -1384,10 +1015,10 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             chunk_length = int(round(chunk_duration * self.config.sampling_rate))
             if chunk_length <= 0:
                 raise ValueError("`chunk_duration` is too small and results in chunk_length <= 0.")
-            if chunk_length % self.config.downsample_rate != 0:
+            if chunk_length % self.config.hop_length != 0:
                 raise ValueError(
-                    "`chunk_duration * config.sampling_rate` must be divisible by `config.downsample_rate`. "
-                    f"Got chunk_length={chunk_length}, downsample_rate={self.config.downsample_rate}."
+                    "`chunk_duration * config.sampling_rate` must be divisible by `config.hop_length`. "
+                    f"Got chunk_length={chunk_length}, hop_length={self.config.hop_length}."
                 )
 
             input_length = int(input_lengths[0].item())
@@ -1459,8 +1090,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         num_quantizers (`int`, *optional*):
             Number of quantizers to use. By default, all quantizers in `audio_codes` are used.
 
-            `chunk_duration` must be <= `config.causal_transformer_context_duration`, and
-            `chunk_duration * config.sampling_rate` must be divisible by `config.downsample_rate`.
+            `chunk_duration` must be <= `config.sliding_window_duration`, and
+            `chunk_duration * config.sampling_rate` must be divisible by `config.hop_length`.
 
         Returns:
             `MossAudioTokenizerDecoderOutput` or tuple containing decoded audio.
@@ -1496,10 +1127,10 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         else:
             if chunk_duration <= 0:
                 raise ValueError("`chunk_duration` must be > 0 when provided.")
-            if chunk_duration > self.config.causal_transformer_context_duration:
+            if chunk_duration > self.config.sliding_window_duration:
                 raise ValueError(
-                    "`chunk_duration` must be <= `config.causal_transformer_context_duration` "
-                    f"({self.config.causal_transformer_context_duration}), got {chunk_duration}."
+                    "`chunk_duration` must be <= `config.sliding_window_duration` "
+                    f"({self.config.sliding_window_duration}), got {chunk_duration}."
                 )
             if B != 1:
                 raise ValueError("Streaming decode via `chunk_duration` currently only supports batch_size=1.")
@@ -1507,13 +1138,13 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             chunk_length = int(round(chunk_duration * self.config.sampling_rate))
             if chunk_length <= 0:
                 raise ValueError("`chunk_duration` is too small and results in chunk_length <= 0.")
-            if chunk_length % self.config.downsample_rate != 0:
+            if chunk_length % self.config.hop_length != 0:
                 raise ValueError(
-                    "`chunk_duration * config.sampling_rate` must be divisible by `config.downsample_rate`. "
-                    f"Got chunk_length={chunk_length}, downsample_rate={self.config.downsample_rate}."
+                    "`chunk_duration * config.sampling_rate` must be divisible by `config.hop_length`. "
+                    f"Got chunk_length={chunk_length}, hop_length={self.config.hop_length}."
                 )
 
-            chunk_frame_length = chunk_length // self.config.downsample_rate
+            chunk_frame_length = chunk_length // self.config.hop_length
             codes_length = int(codes_lengths[0].item())
             if codes_length <= chunk_frame_length:
                 decoder_output = self._decode_frame(audio_codes[..., :codes_length], codes_lengths)

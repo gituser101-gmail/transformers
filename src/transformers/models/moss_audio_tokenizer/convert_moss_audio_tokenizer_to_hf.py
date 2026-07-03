@@ -39,25 +39,18 @@ logging.set_verbosity_info()
 
 def _transformer_config_from_module_kwargs(module_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {
-        "input_dimension": module_kwargs["input_dimension"],
-        "output_dimension": module_kwargs["output_dimension"],
-        "d_model": module_kwargs["d_model"],
-        "num_heads": module_kwargs["num_heads"],
-        "num_layers": module_kwargs["num_layers"],
-        "dim_feedforward": module_kwargs["dim_feedforward"],
-        "causal": module_kwargs.get("causal", True),
-        "norm": module_kwargs.get("norm", "layer_norm"),
-        "positional_embedding": module_kwargs.get("positional_embedding", "rope"),
-        "max_period": module_kwargs.get("max_period", 10000),
-        "hidden_act": module_kwargs.get("hidden_act", "gelu"),
-        "gating": module_kwargs.get("gating", "none"),
-        "layer_scale": module_kwargs.get("layer_scale", 0.01),
-        "conv_layout": module_kwargs.get("conv_layout", True),
+        "input_hidden_size": module_kwargs["input_dimension"],
+        "output_hidden_size": module_kwargs["output_dimension"],
+        "hidden_size": module_kwargs["d_model"],
+        "num_attention_heads": module_kwargs["num_heads"],
+        "num_hidden_layers": module_kwargs["num_layers"],
+        "intermediate_size": module_kwargs["dim_feedforward"],
+        "layer_scale_init_value": module_kwargs.get("layer_scale", 0.01),
     }
 
 
 def _backbone_config_from_legacy_kwargs(module_kwargs: list[dict[str, Any]], config_class):
-    patch_sizes = []
+    sampling_ratios = []
     transformers = []
     transformer_first = False
 
@@ -68,29 +61,30 @@ def _backbone_config_from_legacy_kwargs(module_kwargs: list[dict[str, Any]], con
             transformer_first = module_type == "Transformer"
 
         if module_type == "PatchedPretransform":
-            patch_sizes.append(module_config["patch_size"])
+            sampling_ratios.append(module_config["patch_size"])
         elif module_type == "Transformer":
             transformers.append(_transformer_config_from_module_kwargs(module_config))
         else:
             raise ValueError(f"Unsupported MOSS Audio Tokenizer module type: {module_type}")
 
+    layer_scale_init_value = transformers[0]["layer_scale_init_value"] if transformers else 0.01
+    if any(config["layer_scale_init_value"] != layer_scale_init_value for config in transformers):
+        raise ValueError("All MOSS Audio Tokenizer transformer stages must use the same `layer_scale` value.")
+
+    sampling_ratios_key = (
+        "downsampling_ratios" if config_class is MossAudioTokenizerEncoderConfig else "upsampling_ratios"
+    )
+
     return config_class(
-        patch_sizes=patch_sizes,
+        **{sampling_ratios_key: sampling_ratios},
         transformer_first=transformer_first,
-        input_dimensions=[config["input_dimension"] for config in transformers],
-        output_dimensions=[config["output_dimension"] for config in transformers],
-        d_models=[config["d_model"] for config in transformers],
-        num_heads=[config["num_heads"] for config in transformers],
-        num_layers=[config["num_layers"] for config in transformers],
-        dim_feedforward=[config["dim_feedforward"] for config in transformers],
-        causal=[config["causal"] for config in transformers],
-        norm=[config["norm"] for config in transformers],
-        positional_embedding=[config["positional_embedding"] for config in transformers],
-        max_period=[config["max_period"] for config in transformers],
-        hidden_act=[config["hidden_act"] for config in transformers],
-        gating=[config["gating"] for config in transformers],
-        layer_scale=[config["layer_scale"] for config in transformers],
-        conv_layout=[config["conv_layout"] for config in transformers],
+        input_hidden_sizes=[config["input_hidden_size"] for config in transformers],
+        output_hidden_sizes=[config["output_hidden_size"] for config in transformers],
+        hidden_sizes=[config["hidden_size"] for config in transformers],
+        num_attention_heads=[config["num_attention_heads"] for config in transformers],
+        num_hidden_layers=[config["num_hidden_layers"] for config in transformers],
+        intermediate_sizes=[config["intermediate_size"] for config in transformers],
+        layer_scale_init_value=layer_scale_init_value,
     )
 
 
@@ -114,11 +108,21 @@ def convert_config(config_dict: dict[str, Any]) -> MossAudioTokenizerConfig:
     else:
         quantizer_config = dict(config_dict["quantizer_kwargs"])
     quantizer_config.pop("quantizer_type", None)
+    if "input_dim" in quantizer_config:
+        quantizer_config["input_hidden_size"] = quantizer_config.pop("input_dim")
+    if "rvq_dim" in quantizer_config:
+        quantizer_config["hidden_size"] = quantizer_config.pop("rvq_dim")
+    if "output_dim" in quantizer_config:
+        quantizer_config["output_hidden_size"] = quantizer_config.pop("output_dim")
+    if "num_quantizers" in quantizer_config:
+        quantizer_config["n_codebooks"] = quantizer_config.pop("num_quantizers")
 
     return MossAudioTokenizerConfig(
         sampling_rate=config_dict.get("sampling_rate", config_dict.get("sample_rate", 24000)),
-        downsample_rate=config_dict.get("downsample_rate", 1920),
-        causal_transformer_context_duration=config_dict.get("causal_transformer_context_duration", 10.0),
+        hop_length=config_dict.get("hop_length", config_dict.get("downsample_rate", 1920)),
+        sliding_window_duration=config_dict.get(
+            "sliding_window_duration", config_dict.get("causal_transformer_context_duration", 10.0)
+        ),
         encoder_config=encoder_config,
         decoder_config=decoder_config,
         quantizer_config=MossAudioTokenizerQuantizerConfig(**quantizer_config),
@@ -210,19 +214,15 @@ def _convert_interleaved_projection_rows(weight: torch.Tensor, num_heads: int) -
     return projected.reshape_as(weight)
 
 
-def _split_legacy_projection(
+def _rename_legacy_projection(
     state_dict: dict[str, torch.Tensor],
     source_key: str,
-    target_pattern: str,
-    mult: int,
+    target_key: str,
 ):
     if source_key not in state_dict:
         return
 
-    weight = state_dict.pop(source_key)
-    weight = weight.view(mult, -1, *weight.shape[1:])
-    for index in range(mult):
-        state_dict[target_pattern.format(index=index)] = weight[index]
+    state_dict[target_key] = state_dict.pop(source_key)
 
 
 def convert_state_dict(
@@ -241,29 +241,15 @@ def convert_state_dict(
             continue
 
         prefix = f"{module_name}." if module_name else ""
-        _split_legacy_projection(
+        _rename_legacy_projection(
             state_dict,
             prefix + "in_proj_weight",
-            prefix + "in_projs.{index}.weight",
-            module.mult,
-        )
-        _split_legacy_projection(
-            state_dict,
             prefix + "in_proj.weight",
-            prefix + "in_projs.{index}.weight",
-            module.mult,
-        )
-        _split_legacy_projection(
-            state_dict,
-            prefix + "out_proj.weight",
-            prefix + "out_projs.{index}.weight",
-            module.mult,
         )
 
-        for index in range(module.mult):
-            key = prefix + f"in_projs.{index}.weight"
-            if key in state_dict:
-                state_dict[key] = _convert_interleaved_projection_rows(state_dict[key], module.num_heads)
+        key = prefix + "in_proj.weight"
+        if key in state_dict:
+            state_dict[key] = _convert_interleaved_projection_rows(state_dict[key], module.num_heads)
 
     return state_dict
 
@@ -298,7 +284,7 @@ def create_feature_extractor(config: MossAudioTokenizerConfig) -> MossAudioToken
         feature_size=1,
         sampling_rate=config.sampling_rate,
         padding_value=0.0,
-        hop_length=config.downsample_rate,
+        hop_length=config.hop_length,
         padding_side="right",
         return_attention_mask=True,
     )

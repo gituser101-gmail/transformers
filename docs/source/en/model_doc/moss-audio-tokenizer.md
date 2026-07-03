@@ -82,8 +82,8 @@ decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, return_dict
 ## Streaming Chunks
 
 `chunk_duration` is expressed in seconds. It must be no longer than
-`config.causal_transformer_context_duration`, and `chunk_duration * config.sampling_rate` must be divisible by
-`config.downsample_rate`.
+`config.sliding_window_duration`, and `chunk_duration * config.sampling_rate` must be divisible by
+`config.hop_length`.
 
 ```python
 single_inputs = feature_extractor(
