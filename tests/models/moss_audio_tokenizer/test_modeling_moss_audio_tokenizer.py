@@ -107,6 +107,8 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
         self.assertIsInstance(config.quantizer_config, MossAudioTokenizerQuantizerConfig)
         self.assertEqual(config.sampling_rate, 16000)
         self.assertEqual(config.hop_length, 4)
+        self.assertEqual(config.max_position_embeddings, 2048)
+        self.assertEqual(config.rope_parameters, {"rope_theta": 10000.0, "rope_type": "default"})
         self.assertFalse(hasattr(config, "encoder_config"))
         self.assertFalse(hasattr(config, "decoder_config"))
         self.assertFalse(hasattr(config, "_encoder_config"))
@@ -186,8 +188,12 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
             "num_hidden_layers": 1,
             "intermediate_size": 16,
             "context": 16,
+            "max_position_embeddings": 32,
+            "rope_parameters": {"rope_theta": 5000.0},
         }
         transformer = MossAudioTokenizerTransformer(**transformer_kwargs).to(torch_device).eval()
+        self.assertEqual(transformer.rope.config.max_position_embeddings, 32)
+        self.assertEqual(transformer.rope.config.rope_parameters, {"rope_theta": 5000.0, "rope_type": "default"})
         hidden_states = torch.randn(1, 6, 8, device=torch_device)
         with torch.no_grad():
             output = transformer(hidden_states)

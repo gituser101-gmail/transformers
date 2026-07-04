@@ -28,10 +28,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ...cache_utils import DynamicSlidingWindowLayer
+from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_func_from_hub, use_kernelized_func
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, RopeParameters, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedAudioTokenizerBase
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring
+from ...utils.generic import maybe_autocast
 from .configuration_moss_audio_tokenizer import MossAudioTokenizerConfig
 
 
@@ -193,27 +196,87 @@ class MossAudioTokenizerLayerScale(nn.Module):
 
 
 class MossAudioTokenizerRotaryEmbedding(nn.Module):
-    """Rotary positional embedding (RoPE)."""
+    inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
-    inv_freq: torch.Tensor
-
-    def __init__(self, head_dim: int = 64, device=None):
+    def __init__(self, config: PreTrainedConfig, device=None):
         super().__init__()
-        inv_freq = 1.0 / (
-            10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.int64, device=device).float() / head_dim)
-        )
+        self.max_seq_len_cached = config.max_position_embeddings
+        self.original_max_seq_len = config.max_position_embeddings
+
+        self.config = config
+
+        self.rope_type = self.config.rope_parameters["rope_type"]
+        rope_init_fn: Callable = self.compute_default_rope_parameters
+        if self.rope_type != "default":
+            rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
+        inv_freq, self.attention_scaling = rope_init_fn(self.config, device)
+
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.attention_scaling = 1.0
+        self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
+
+    @staticmethod
+    def compute_default_rope_parameters(
+        config: PreTrainedConfig | None = None,
+        device: torch.device | None = None,
+        seq_len: int | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+            device (`torch.device`):
+                The device to use for initialization of the inverse frequencies.
+            seq_len (`int`, *optional*):
+                The current sequence length. Unused for this type of RoPE.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.rope_parameters["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+
+        # Compute the inverse frequencies
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim)
+        )
+        return inv_freq, attention_factor
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    def forward(self, x, position_ids):
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
         position_ids_expanded = position_ids[:, None, :].float()
-        freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
+
+        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+        with maybe_autocast(device_type=device_type, enabled=False):  # Force float32
+            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos() * self.attention_scaling
+            sin = emb.sin() * self.attention_scaling
+
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
+def _create_rope_config(
+    hidden_size: int,
+    num_attention_heads: int,
+    max_position_embeddings: int,
+    rope_parameters: RopeParameters | dict | None,
+) -> PreTrainedConfig:
+    rope_parameters = dict(rope_parameters or {})
+    rope_parameters.setdefault("rope_type", rope_parameters.get("type", "default"))
+    rope_parameters.setdefault("rope_theta", 10000.0)
+
+    return PreTrainedConfig(
+        hidden_size=hidden_size,
+        num_attention_heads=num_attention_heads,
+        head_dim=hidden_size // num_attention_heads,
+        max_position_embeddings=max_position_embeddings,
+        rope_parameters=rope_parameters,
+    )
 
 
 @dataclass
@@ -500,6 +563,8 @@ class MossAudioTokenizerTransformer(StreamingModule):
         num_hidden_layers: int,
         context: int,
         intermediate_size: int = 2048,
+        max_position_embeddings: int = 2048,
+        rope_parameters: RopeParameters | dict | None = None,
         device=None,
         dtype=None,
         **kwargs,
@@ -511,7 +576,13 @@ class MossAudioTokenizerTransformer(StreamingModule):
                 f"got hidden_size={hidden_size}, num_attention_heads={num_attention_heads}"
             )
 
-        self.rope = MossAudioTokenizerRotaryEmbedding(head_dim=hidden_size // num_attention_heads, device=device)
+        rope_config = _create_rope_config(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            max_position_embeddings=max_position_embeddings,
+            rope_parameters=rope_parameters,
+        )
+        self.rope = MossAudioTokenizerRotaryEmbedding(config=rope_config, device=device)
 
         self.layers = nn.ModuleList()
         for _ in range(num_hidden_layers):
@@ -809,6 +880,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
                         num_hidden_layers=config.num_hidden_layers[index],
                         intermediate_size=config.intermediate_sizes[index],
                         layer_scale_init_value=config.layer_scale_init_value,
+                        max_position_embeddings=config.max_position_embeddings,
+                        rope_parameters=config.rope_parameters,
                         context=int(current_frame_rate * self.config.sliding_window_duration),
                     )
                 )
@@ -864,6 +937,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
                         num_hidden_layers=decoder_num_hidden_layers[index],
                         intermediate_size=decoder_intermediate_sizes[index],
                         layer_scale_init_value=config.layer_scale_init_value,
+                        max_position_embeddings=config.max_position_embeddings,
+                        rope_parameters=config.rope_parameters,
                         context=int(current_frame_rate * self.config.sliding_window_duration),
                     )
                 )

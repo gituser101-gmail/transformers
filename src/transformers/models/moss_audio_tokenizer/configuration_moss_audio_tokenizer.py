@@ -20,6 +20,7 @@ from typing import Any
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
+from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
@@ -72,12 +73,16 @@ class MossAudioTokenizerConfig(PreTrainedConfig):
         Hidden sizes for transformer stages.
     num_attention_heads (`List[int]`, *optional*):
         Number of attention heads for transformer stages.
+    max_position_embeddings (`int`, *optional*, defaults to 2048):
+        Maximum sequence length used to cache rotary position embeddings.
     num_hidden_layers (`List[int]`, *optional*):
         Number of layers for transformer stages.
     intermediate_sizes (`List[int]`, *optional*):
         Feed-forward dimensions for transformer stages.
     layer_scale_init_value (`float`, *optional*, defaults to 0.01):
         Layer scale initialization for transformer stages.
+    rope_parameters (`dict`, *optional*):
+        Dictionary containing the RoPE parameters used in the attention layers.
     quantizer_config (`dict` or `MossAudioTokenizerQuantizerConfig`, *optional*):
         Residual LFQ quantizer configuration.
     """
@@ -93,9 +98,11 @@ class MossAudioTokenizerConfig(PreTrainedConfig):
     output_hidden_sizes: list[int] | tuple[int, ...] = (384, 384, 640, 768)
     hidden_sizes: list[int] | tuple[int, ...] = (768, 768, 768, 1280)
     num_attention_heads: list[int] | tuple[int, ...] = (12, 12, 12, 20)
+    max_position_embeddings: int = 2048
     num_hidden_layers: list[int] | tuple[int, ...] = (12, 12, 12, 32)
     intermediate_sizes: list[int] | tuple[int, ...] = (3072, 3072, 3072, 5120)
     layer_scale_init_value: float = 0.01
+    rope_parameters: RopeParameters | dict | None = None
     quantizer_config: dict[str, Any] | MossAudioTokenizerQuantizerConfig = field(
         default_factory=MossAudioTokenizerQuantizerConfig
     )
