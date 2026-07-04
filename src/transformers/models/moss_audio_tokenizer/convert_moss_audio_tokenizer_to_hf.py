@@ -17,14 +17,13 @@ import argparse
 import gc
 import json
 import os
+import re
 from typing import Any
 
 import torch
 
 from transformers import (
     MossAudioTokenizerConfig,
-    MossAudioTokenizerDecoderConfig,
-    MossAudioTokenizerEncoderConfig,
     MossAudioTokenizerFeatureExtractor,
     MossAudioTokenizerModel,
     MossAudioTokenizerQuantizerConfig,
@@ -35,6 +34,16 @@ from transformers.utils.hub import cached_file
 
 logger = logging.get_logger(__name__)
 logging.set_verbosity_info()
+
+
+# fmt: off
+STATE_DICT_MAPPING = {
+    r"\.weight_g$": r".parametrizations.weight.original0",
+    r"\.weight_v$": r".parametrizations.weight.original1",
+    r"\.alpha$": r".weight",
+    r"\.in_proj_weight$": r".in_proj.weight",
+}
+# fmt: on
 
 
 def _transformer_config_from_module_kwargs(module_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -49,7 +58,7 @@ def _transformer_config_from_module_kwargs(module_kwargs: dict[str, Any]) -> dic
     }
 
 
-def _backbone_config_from_legacy_kwargs(module_kwargs: list[dict[str, Any]], config_class):
+def _config_from_encoder_kwargs(module_kwargs: list[dict[str, Any]]) -> dict[str, Any]:
     sampling_ratios = []
     transformers = []
     transformer_first = False
@@ -71,42 +80,23 @@ def _backbone_config_from_legacy_kwargs(module_kwargs: list[dict[str, Any]], con
     if any(config["layer_scale_init_value"] != layer_scale_init_value for config in transformers):
         raise ValueError("All MOSS Audio Tokenizer transformer stages must use the same `layer_scale` value.")
 
-    sampling_ratios_key = (
-        "downsampling_ratios" if config_class is MossAudioTokenizerEncoderConfig else "upsampling_ratios"
-    )
-
-    return config_class(
-        **{sampling_ratios_key: sampling_ratios},
-        transformer_first=transformer_first,
-        input_hidden_sizes=[config["input_hidden_size"] for config in transformers],
-        output_hidden_sizes=[config["output_hidden_size"] for config in transformers],
-        hidden_sizes=[config["hidden_size"] for config in transformers],
-        num_attention_heads=[config["num_attention_heads"] for config in transformers],
-        num_hidden_layers=[config["num_hidden_layers"] for config in transformers],
-        intermediate_sizes=[config["intermediate_size"] for config in transformers],
-        layer_scale_init_value=layer_scale_init_value,
-    )
+    return {
+        "downsampling_ratios": sampling_ratios,
+        "transformer_first": transformer_first,
+        "input_hidden_sizes": [config["input_hidden_size"] for config in transformers],
+        "output_hidden_sizes": [config["output_hidden_size"] for config in transformers],
+        "hidden_sizes": [config["hidden_size"] for config in transformers],
+        "num_attention_heads": [config["num_attention_heads"] for config in transformers],
+        "num_hidden_layers": [config["num_hidden_layers"] for config in transformers],
+        "intermediate_sizes": [config["intermediate_size"] for config in transformers],
+        "layer_scale_init_value": layer_scale_init_value,
+    }
 
 
 def convert_config(config_dict: dict[str, Any]) -> MossAudioTokenizerConfig:
-    if "encoder_config" in config_dict:
-        encoder_config = config_dict["encoder_config"]
-    else:
-        encoder_config = _backbone_config_from_legacy_kwargs(
-            config_dict["encoder_kwargs"], MossAudioTokenizerEncoderConfig
-        )
+    model_config = _config_from_encoder_kwargs(config_dict["encoder_kwargs"])
 
-    if "decoder_config" in config_dict:
-        decoder_config = config_dict["decoder_config"]
-    else:
-        decoder_config = _backbone_config_from_legacy_kwargs(
-            config_dict["decoder_kwargs"], MossAudioTokenizerDecoderConfig
-        )
-
-    if "quantizer_config" in config_dict:
-        quantizer_config = dict(config_dict["quantizer_config"])
-    else:
-        quantizer_config = dict(config_dict["quantizer_kwargs"])
+    quantizer_config = dict(config_dict["quantizer_kwargs"])
     quantizer_config.pop("quantizer_type", None)
     if "input_dim" in quantizer_config:
         quantizer_config["input_hidden_size"] = quantizer_config.pop("input_dim")
@@ -119,12 +109,10 @@ def convert_config(config_dict: dict[str, Any]) -> MossAudioTokenizerConfig:
 
     return MossAudioTokenizerConfig(
         sampling_rate=config_dict.get("sampling_rate", config_dict.get("sample_rate", 24000)),
-        hop_length=config_dict.get("hop_length", config_dict.get("downsample_rate", 1920)),
         sliding_window_duration=config_dict.get(
             "sliding_window_duration", config_dict.get("causal_transformer_context_duration", 10.0)
         ),
-        encoder_config=encoder_config,
-        decoder_config=decoder_config,
+        **model_config,
         quantizer_config=MossAudioTokenizerQuantizerConfig(**quantizer_config),
     )
 
@@ -197,11 +185,9 @@ def _load_state_dict(input_path_or_repo: str, revision: str | None = None) -> di
     )
 
 
-def _rewrite_weight_norm_key(key: str) -> str:
-    if key.endswith(".weight_g"):
-        return key[: -len(".weight_g")] + ".parametrizations.weight.original0"
-    if key.endswith(".weight_v"):
-        return key[: -len(".weight_v")] + ".parametrizations.weight.original1"
+def _rename_state_dict_key(key: str) -> str:
+    for pattern, replacement in STATE_DICT_MAPPING.items():
+        key = re.sub(pattern, replacement, key)
     return key
 
 
@@ -214,42 +200,24 @@ def _convert_interleaved_projection_rows(weight: torch.Tensor, num_heads: int) -
     return projected.reshape_as(weight)
 
 
-def _rename_legacy_projection(
-    state_dict: dict[str, torch.Tensor],
-    source_key: str,
-    target_key: str,
-):
-    if source_key not in state_dict:
-        return
-
-    state_dict[target_key] = state_dict.pop(source_key)
-
-
 def convert_state_dict(
     original_state_dict: dict[str, torch.Tensor], model: MossAudioTokenizerModel
 ) -> dict[str, torch.Tensor]:
     state_dict = {}
     for key, value in original_state_dict.items():
-        key = _rewrite_weight_norm_key(key)
+        new_key = _rename_state_dict_key(key)
         if key.endswith(".alpha"):
-            key = key[: -len(".alpha")] + ".weight"
             value = value.reshape(-1)
-        state_dict[key] = value
+        state_dict[new_key] = value
 
     for module_name, module in model.named_modules():
         if module.__class__.__name__ != "MossAudioTokenizerAttention":
             continue
 
         prefix = f"{module_name}." if module_name else ""
-        _rename_legacy_projection(
-            state_dict,
-            prefix + "in_proj_weight",
-            prefix + "in_proj.weight",
-        )
-
         key = prefix + "in_proj.weight"
         if key in state_dict:
-            state_dict[key] = _convert_interleaved_projection_rows(state_dict[key], module.num_heads)
+            state_dict[key] = _convert_interleaved_projection_rows(state_dict[key], module.num_attention_heads)
 
     return state_dict
 

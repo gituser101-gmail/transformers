@@ -22,8 +22,6 @@ from transformers import (
     AutoModel,
     AutoModelForAudioTokenization,
     MossAudioTokenizerConfig,
-    MossAudioTokenizerDecoderConfig,
-    MossAudioTokenizerEncoderConfig,
     MossAudioTokenizerFeatureExtractor,
     MossAudioTokenizerQuantizerConfig,
 )
@@ -40,10 +38,14 @@ if is_torch_available():
 def get_moss_audio_tokenizer_config(**kwargs):
     return MossAudioTokenizerConfig(
         sampling_rate=16000,
-        hop_length=4,
         sliding_window_duration=1.0,
-        encoder_config=MossAudioTokenizerEncoderConfig(downsampling_ratios=[4], input_hidden_sizes=[]),
-        decoder_config=MossAudioTokenizerDecoderConfig(upsampling_ratios=[4], input_hidden_sizes=[]),
+        downsampling_ratios=[4],
+        input_hidden_sizes=[],
+        output_hidden_sizes=[],
+        hidden_sizes=[],
+        num_attention_heads=[],
+        num_hidden_layers=[],
+        intermediate_sizes=[],
         quantizer_config=MossAudioTokenizerQuantizerConfig(
             input_hidden_size=4,
             hidden_size=4,
@@ -62,7 +64,10 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
 
     def setUp(self):
         self.config_tester = ConfigTester(
-            self, config_class=MossAudioTokenizerConfig, common_properties=[], has_text_modality=False
+            self,
+            config_class=MossAudioTokenizerConfig,
+            common_properties=[],
+            has_text_modality=False,
         )
 
     def test_config(self):
@@ -71,17 +76,24 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
     def test_auto_config_and_model(self):
         config = AutoConfig.for_model("moss-audio-tokenizer")
         self.assertIsInstance(config, MossAudioTokenizerConfig)
+        self.assertIsInstance(config.quantizer_config, MossAudioTokenizerQuantizerConfig)
 
         model = AutoModel.from_config(get_moss_audio_tokenizer_config())
         self.assertIsInstance(model, MossAudioTokenizerModel)
 
     def test_sub_configs(self):
+        self.assertIsInstance(MossAudioTokenizerConfig().quantizer_config, MossAudioTokenizerQuantizerConfig)
+
         config = MossAudioTokenizerConfig(
             sampling_rate=16000,
-            hop_length=4,
             sliding_window_duration=1.0,
-            encoder_config=MossAudioTokenizerEncoderConfig(downsampling_ratios=[4], input_hidden_sizes=[]),
-            decoder_config=MossAudioTokenizerDecoderConfig(upsampling_ratios=[4], input_hidden_sizes=[]),
+            downsampling_ratios=[4],
+            input_hidden_sizes=[],
+            output_hidden_sizes=[],
+            hidden_sizes=[],
+            num_attention_heads=[],
+            num_hidden_layers=[],
+            intermediate_sizes=[],
             quantizer_config=MossAudioTokenizerQuantizerConfig(
                 input_hidden_size=4,
                 hidden_size=4,
@@ -92,32 +104,19 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
             ),
         )
 
-        self.assertIsInstance(config.encoder_config, MossAudioTokenizerEncoderConfig)
-        self.assertIsInstance(config.decoder_config, MossAudioTokenizerDecoderConfig)
         self.assertIsInstance(config.quantizer_config, MossAudioTokenizerQuantizerConfig)
         self.assertEqual(config.sampling_rate, 16000)
-        self.assertEqual(config.encoder_config.downsampling_ratios, [4])
-        self.assertEqual(config.encoder_config.input_hidden_sizes, [])
-        self.assertEqual(config.decoder_config.upsampling_ratios, [4])
-        self.assertEqual(config.decoder_config.input_hidden_sizes, [])
+        self.assertEqual(config.hop_length, 4)
+        self.assertFalse(hasattr(config, "encoder_config"))
+        self.assertFalse(hasattr(config, "decoder_config"))
+        self.assertFalse(hasattr(config, "_encoder_config"))
+        self.assertFalse(hasattr(config, "_decoder_config"))
+        self.assertEqual(config.quantizer_config.n_codebooks, 2)
 
         config_dict = config.to_dict()
-        self.assertIn("encoder_config", config_dict)
-        self.assertIn("decoder_config", config_dict)
+        self.assertNotIn("encoder_config", config_dict)
+        self.assertNotIn("decoder_config", config_dict)
         self.assertIn("quantizer_config", config_dict)
-        self.assertNotIn("quantizer_type", config_dict["quantizer_config"])
-
-        transformer_encoder_config = MossAudioTokenizerEncoderConfig(
-            downsampling_ratios=[],
-            input_hidden_sizes=[4],
-            output_hidden_sizes=[4],
-            hidden_sizes=[4],
-            num_attention_heads=[1],
-            num_hidden_layers=[1],
-            intermediate_sizes=[8],
-            layer_scale_init_value=0.02,
-        )
-        self.assertEqual(transformer_encoder_config.layer_scale_init_value, 0.02)
 
     def test_encode_decode_and_forward(self):
         config = get_moss_audio_tokenizer_config()

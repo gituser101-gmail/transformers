@@ -935,7 +935,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
 
         feature_extractor = MossAudioTokenizerFeatureExtractor(
             sampling_rate=int(self.model_config.sampling_rate),
-            hop_length=int(audio_tokenizer.config.downsample_rate),
+            hop_length=int(audio_tokenizer.config.hop_length),
         )
         audio_inputs = feature_extractor(
             wav_list_,

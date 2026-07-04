@@ -13,144 +13,14 @@
 # limitations under the License.
 """MossAudioTokenizer model configuration."""
 
+import math
+from dataclasses import field
 from typing import Any
 
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
-
-
-@auto_docstring(checkpoint="OpenMOSS-Team/MOSS-Audio-Tokenizer")
-@strict
-class MossAudioTokenizerBackboneConfig(PreTrainedConfig):
-    r"""
-    transformer_first (`bool`, *optional*, defaults to `False`):
-        Whether transformer stages are ordered before sampling-ratio stages.
-    input_hidden_sizes (`List[int]`, *optional*):
-        Input hidden sizes for transformer stages.
-    output_hidden_sizes (`List[int]`, *optional*):
-        Output hidden sizes for transformer stages.
-    num_attention_heads (`List[int]`, *optional*):
-        Number of attention heads for transformer stages.
-    num_hidden_layers (`List[int]`, *optional*):
-        Number of layers for transformer stages.
-    intermediate_sizes (`List[int]`, *optional*):
-        Feed-forward dimensions for transformer stages.
-    layer_scale_init_value (`float`, *optional*, defaults to 0.01):
-        Layer scale initialization for transformer stages.
-    """
-
-    model_type = "moss-audio-tokenizer-backbone"
-
-    transformer_first: bool = False
-    input_hidden_sizes: list[int] | tuple[int, ...] = ()
-    output_hidden_sizes: list[int] | tuple[int, ...] = ()
-    hidden_sizes: list[int] | tuple[int, ...] = ()
-    num_attention_heads: list[int] | tuple[int, ...] = ()
-    num_hidden_layers: list[int] | tuple[int, ...] = ()
-    intermediate_sizes: list[int] | tuple[int, ...] = ()
-    layer_scale_init_value: float = 0.01
-
-    def __post_init__(self, **kwargs):
-        self.input_hidden_sizes = list(self.input_hidden_sizes)
-
-        num_transformer_stages = len(self.input_hidden_sizes)
-        for field_name in (
-            "output_hidden_sizes",
-            "hidden_sizes",
-            "num_attention_heads",
-            "num_hidden_layers",
-            "intermediate_sizes",
-        ):
-            value = list(getattr(self, field_name))
-            if len(value) != num_transformer_stages:
-                raise ValueError(f"`{field_name}` must have length {num_transformer_stages}, got {len(value)}.")
-            setattr(self, field_name, value)
-
-        super().__post_init__(**kwargs)
-
-
-@auto_docstring(checkpoint="OpenMOSS-Team/MOSS-Audio-Tokenizer")
-@strict
-class MossAudioTokenizerEncoderConfig(MossAudioTokenizerBackboneConfig):
-    r"""
-    This is the configuration class for the MossAudioTokenizer encoder stack.
-
-    downsampling_ratios (`List[int]`, *optional*):
-        Ratios for each downsampling stage.
-    transformer_first (`bool`, *optional*, defaults to `False`):
-        Whether transformer stages are ordered before downsampling stages.
-    input_hidden_sizes (`List[int]`, *optional*):
-        Input hidden sizes for transformer stages.
-    output_hidden_sizes (`List[int]`, *optional*):
-        Output hidden sizes for transformer stages.
-    num_attention_heads (`List[int]`, *optional*):
-        Number of attention heads for transformer stages.
-    num_hidden_layers (`List[int]`, *optional*):
-        Number of layers for transformer stages.
-    intermediate_sizes (`List[int]`, *optional*):
-        Feed-forward dimensions for transformer stages.
-    layer_scale_init_value (`float`, *optional*, defaults to 0.01):
-        Layer scale initialization for transformer stages.
-    """
-
-    model_type = "moss-audio-tokenizer-encoder"
-    base_config_key = "encoder_config"
-
-    downsampling_ratios: list[int] | tuple[int, ...] = (240, 2, 2, 2)
-    transformer_first: bool = False
-    input_hidden_sizes: list[int] | tuple[int, ...] = (240, 768, 768, 1280)
-    output_hidden_sizes: list[int] | tuple[int, ...] = (384, 384, 640, 768)
-    hidden_sizes: list[int] | tuple[int, ...] = (768, 768, 768, 1280)
-    num_attention_heads: list[int] | tuple[int, ...] = (12, 12, 12, 20)
-    num_hidden_layers: list[int] | tuple[int, ...] = (12, 12, 12, 32)
-    intermediate_sizes: list[int] | tuple[int, ...] = (3072, 3072, 3072, 5120)
-
-    def __post_init__(self, **kwargs):
-        self.downsampling_ratios = list(self.downsampling_ratios)
-        super().__post_init__(**kwargs)
-
-
-@auto_docstring(checkpoint="OpenMOSS-Team/MOSS-Audio-Tokenizer")
-@strict
-class MossAudioTokenizerDecoderConfig(MossAudioTokenizerBackboneConfig):
-    r"""
-    This is the configuration class for the MossAudioTokenizer decoder stack.
-
-    upsampling_ratios (`List[int]`, *optional*):
-        Ratios for each upsampling stage.
-    transformer_first (`bool`, *optional*, defaults to `True`):
-        Whether transformer stages are ordered before upsampling stages.
-    input_hidden_sizes (`List[int]`, *optional*):
-        Input hidden sizes for transformer stages.
-    output_hidden_sizes (`List[int]`, *optional*):
-        Output hidden sizes for transformer stages.
-    num_attention_heads (`List[int]`, *optional*):
-        Number of attention heads for transformer stages.
-    num_hidden_layers (`List[int]`, *optional*):
-        Number of layers for transformer stages.
-    intermediate_sizes (`List[int]`, *optional*):
-        Feed-forward dimensions for transformer stages.
-    layer_scale_init_value (`float`, *optional*, defaults to 0.01):
-        Layer scale initialization for transformer stages.
-    """
-
-    model_type = "moss-audio-tokenizer-decoder"
-    base_config_key = "decoder_config"
-
-    upsampling_ratios: list[int] | tuple[int, ...] = (2, 2, 2, 240)
-    transformer_first: bool = True
-    input_hidden_sizes: list[int] | tuple[int, ...] = (768, 640, 384, 384)
-    output_hidden_sizes: list[int] | tuple[int, ...] = (1280, 768, 768, 240)
-    hidden_sizes: list[int] | tuple[int, ...] = (1280, 768, 768, 768)
-    num_attention_heads: list[int] | tuple[int, ...] = (20, 12, 12, 12)
-    num_hidden_layers: list[int] | tuple[int, ...] = (32, 12, 12, 12)
-    intermediate_sizes: list[int] | tuple[int, ...] = (5120, 3072, 3072, 3072)
-
-    def __post_init__(self, **kwargs):
-        self.upsampling_ratios = list(self.upsampling_ratios)
-        super().__post_init__(**kwargs)
 
 
 @auto_docstring(checkpoint="OpenMOSS-Team/MOSS-Audio-Tokenizer")
@@ -167,6 +37,8 @@ class MossAudioTokenizerQuantizerConfig(PreTrainedConfig):
         Number of residual quantizers.
     codebook_size (`int`, *optional*, defaults to 1024):
         Number of entries in each codebook.
+    codebook_dim (`int`, *optional*, defaults to 8):
+        Dimensionality of each codebook entry.
     """
 
     model_type = "moss-audio-tokenizer-quantizer"
@@ -184,73 +56,62 @@ class MossAudioTokenizerQuantizerConfig(PreTrainedConfig):
 @strict
 class MossAudioTokenizerConfig(PreTrainedConfig):
     r"""
-    hop_length (`int`, *optional*, defaults to 1920):
-        Number of waveform samples between consecutive audio code frames.
+    sampling_rate (`int`, *optional*, defaults to 24000):
+        Sampling rate of the tokenizer.
     sliding_window_duration (`float`, *optional*, defaults to 10.0):
         Sliding-window attention duration in seconds.
-    encoder_config (`dict` or `MossAudioTokenizerEncoderConfig`, *optional*):
-        Encoder stack configuration.
-    decoder_config (`dict` or `MossAudioTokenizerDecoderConfig`, *optional*):
-        Decoder stack configuration.
+    downsampling_ratios (`List[int]`, *optional*, defaults to `[240, 2, 2, 2]`):
+        Downsampling ratios for each encoder stage.
+    transformer_first (`bool`, *optional*, defaults to `False`):
+        Whether transformer stages are ordered before downsampling stages.
+    input_hidden_sizes (`List[int]`, *optional*):
+        Input hidden sizes for transformer stages.
+    output_hidden_sizes (`List[int]`, *optional*):
+        Output hidden sizes for transformer stages.
+    hidden_sizes (`List[int]`, *optional*):
+        Hidden sizes for transformer stages.
+    num_attention_heads (`List[int]`, *optional*):
+        Number of attention heads for transformer stages.
+    num_hidden_layers (`List[int]`, *optional*):
+        Number of layers for transformer stages.
+    intermediate_sizes (`List[int]`, *optional*):
+        Feed-forward dimensions for transformer stages.
+    layer_scale_init_value (`float`, *optional*, defaults to 0.01):
+        Layer scale initialization for transformer stages.
     quantizer_config (`dict` or `MossAudioTokenizerQuantizerConfig`, *optional*):
         Residual LFQ quantizer configuration.
-
-    Example:
-
-    ```python
-    >>> from transformers import MossAudioTokenizerModel, MossAudioTokenizerConfig
-
-    >>> configuration = MossAudioTokenizerConfig()
-    >>> model = MossAudioTokenizerModel(configuration)
-    >>> configuration = model.config
-    ```
     """
 
     model_type = "moss-audio-tokenizer"
-    sub_configs = {
-        "encoder_config": MossAudioTokenizerEncoderConfig,
-        "decoder_config": MossAudioTokenizerDecoderConfig,
-        "quantizer_config": MossAudioTokenizerQuantizerConfig,
-    }
+    sub_configs = {"quantizer_config": MossAudioTokenizerQuantizerConfig}
 
     sampling_rate: int = 24000
-    hop_length: int = 1920
     sliding_window_duration: int | float = 10.0
-    encoder_config: dict[str, Any] | MossAudioTokenizerEncoderConfig | None = None
-    decoder_config: dict[str, Any] | MossAudioTokenizerDecoderConfig | None = None
-    quantizer_config: dict[str, Any] | MossAudioTokenizerQuantizerConfig | None = None
+    downsampling_ratios: list[int] | tuple[int, ...] = (240, 2, 2, 2)
+    transformer_first: bool = False
+    input_hidden_sizes: list[int] | tuple[int, ...] = (240, 768, 768, 1280)
+    output_hidden_sizes: list[int] | tuple[int, ...] = (384, 384, 640, 768)
+    hidden_sizes: list[int] | tuple[int, ...] = (768, 768, 768, 1280)
+    num_attention_heads: list[int] | tuple[int, ...] = (12, 12, 12, 20)
+    num_hidden_layers: list[int] | tuple[int, ...] = (12, 12, 12, 32)
+    intermediate_sizes: list[int] | tuple[int, ...] = (3072, 3072, 3072, 5120)
+    layer_scale_init_value: float = 0.01
+    quantizer_config: dict[str, Any] | MossAudioTokenizerQuantizerConfig = field(
+        default_factory=MossAudioTokenizerQuantizerConfig
+    )
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = MossAudioTokenizerEncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = MossAudioTokenizerEncoderConfig()
-
-        if isinstance(self.decoder_config, dict):
-            self.decoder_config = MossAudioTokenizerDecoderConfig(**self.decoder_config)
-        elif self.decoder_config is None:
-            self.decoder_config = MossAudioTokenizerDecoderConfig()
-
         if isinstance(self.quantizer_config, dict):
             self.quantizer_config = MossAudioTokenizerQuantizerConfig(**self.quantizer_config)
-        elif self.quantizer_config is None:
-            self.quantizer_config = MossAudioTokenizerQuantizerConfig()
 
         super().__post_init__(**kwargs)
 
     @property
-    def codebook_size(self) -> int:
-        return self.quantizer_config.codebook_size
-
-    @property
-    def frame_rate(self) -> float:
-        return self.sampling_rate / self.hop_length
+    def hop_length(self):
+        return int(math.prod(self.downsampling_ratios))
 
 
 __all__ = [
-    "MossAudioTokenizerBackboneConfig",
     "MossAudioTokenizerConfig",
-    "MossAudioTokenizerDecoderConfig",
-    "MossAudioTokenizerEncoderConfig",
     "MossAudioTokenizerQuantizerConfig",
 ]

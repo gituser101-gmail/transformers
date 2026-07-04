@@ -24,8 +24,6 @@ if is_torch_available():
 
     from transformers import (
         MossAudioTokenizerConfig,
-        MossAudioTokenizerDecoderConfig,
-        MossAudioTokenizerEncoderConfig,
         MossAudioTokenizerModel,
         MossAudioTokenizerQuantizerConfig,
         MossTTSDelayConfig,
@@ -98,14 +96,18 @@ if is_torch_available():
             super().__init__(
                 MossAudioTokenizerConfig(
                     sampling_rate=16000,
-                    downsample_rate=4,
-                    encoder_config=MossAudioTokenizerEncoderConfig(patch_sizes=[4], input_dimensions=[]),
-                    decoder_config=MossAudioTokenizerDecoderConfig(patch_sizes=[4], input_dimensions=[]),
+                    downsampling_ratios=[4],
+                    input_hidden_sizes=[],
+                    output_hidden_sizes=[],
+                    hidden_sizes=[],
+                    num_attention_heads=[],
+                    num_hidden_layers=[],
+                    intermediate_sizes=[],
                     quantizer_config=MossAudioTokenizerQuantizerConfig(
-                        input_dim=4,
-                        rvq_dim=4,
-                        output_dim=4,
-                        num_quantizers=2,
+                        input_hidden_size=4,
+                        hidden_size=4,
+                        output_hidden_size=4,
+                        n_codebooks=2,
                         codebook_size=16,
                         codebook_dim=2,
                     ),
@@ -217,10 +219,12 @@ class MossTTSDelayProcessorTest(unittest.TestCase):
                 self.seen_input_values_shape = tuple(input_values.shape)
                 self.seen_padding_mask = padding_mask.detach().cpu()
 
-                downsample_rate = int(self.config.downsample_rate)
-                num_quantizers = num_quantizers if num_quantizers is not None else int(self.config.num_quantizers)
-                max_length = input_values.shape[-1] // downsample_rate
-                audio_codes_lengths = (padding_mask.sum(dim=-1).long() + downsample_rate - 1) // downsample_rate
+                hop_length = int(self.config.hop_length)
+                num_quantizers = (
+                    num_quantizers if num_quantizers is not None else int(self.config.quantizer_config.n_codebooks)
+                )
+                max_length = input_values.shape[-1] // hop_length
+                audio_codes_lengths = (padding_mask.sum(dim=-1).long() + hop_length - 1) // hop_length
                 audio_codes = torch.zeros(
                     input_values.shape[0],
                     num_quantizers,

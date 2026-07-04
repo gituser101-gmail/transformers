@@ -718,15 +718,14 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
 
         current_frame_rate: float = float(self.config.sampling_rate)
         self.encoder = nn.ModuleList()
-        encoder_config = config.encoder_config
-        num_encoder_patch_stages = len(encoder_config.downsampling_ratios)
-        num_encoder_transformer_stages = len(encoder_config.input_hidden_sizes)
+        num_encoder_patch_stages = len(config.downsampling_ratios)
+        num_encoder_transformer_stages = len(config.input_hidden_sizes)
 
         for index in range(max(num_encoder_patch_stages, num_encoder_transformer_stages)):
-            if not encoder_config.transformer_first and index < num_encoder_patch_stages:
+            if not config.transformer_first and index < num_encoder_patch_stages:
                 self.encoder.append(
                     MossAudioTokenizerPatchedPretransform(
-                        sampling_ratio=encoder_config.downsampling_ratios[index],
+                        sampling_ratio=config.downsampling_ratios[index],
                         is_downsample=True,
                     )
                 )
@@ -735,21 +734,21 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             if index < num_encoder_transformer_stages:
                 self.encoder.append(
                     MossAudioTokenizerProjectedTransformer(
-                        input_hidden_size=encoder_config.input_hidden_sizes[index],
-                        output_hidden_size=encoder_config.output_hidden_sizes[index],
-                        hidden_size=encoder_config.hidden_sizes[index],
-                        num_attention_heads=encoder_config.num_attention_heads[index],
-                        num_hidden_layers=encoder_config.num_hidden_layers[index],
-                        intermediate_size=encoder_config.intermediate_sizes[index],
-                        layer_scale_init_value=encoder_config.layer_scale_init_value,
+                        input_hidden_size=config.input_hidden_sizes[index],
+                        output_hidden_size=config.output_hidden_sizes[index],
+                        hidden_size=config.hidden_sizes[index],
+                        num_attention_heads=config.num_attention_heads[index],
+                        num_hidden_layers=config.num_hidden_layers[index],
+                        intermediate_size=config.intermediate_sizes[index],
+                        layer_scale_init_value=config.layer_scale_init_value,
                         context=int(current_frame_rate * self.config.sliding_window_duration),
                     )
                 )
 
-            if encoder_config.transformer_first and index < num_encoder_patch_stages:
+            if config.transformer_first and index < num_encoder_patch_stages:
                 self.encoder.append(
                     MossAudioTokenizerPatchedPretransform(
-                        sampling_ratio=encoder_config.downsampling_ratios[index],
+                        sampling_ratio=config.downsampling_ratios[index],
                         is_downsample=True,
                     )
                 )
@@ -766,15 +765,22 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         )
 
         self.decoder = nn.ModuleList()
-        decoder_config = config.decoder_config
-        num_decoder_patch_stages = len(decoder_config.upsampling_ratios)
-        num_decoder_transformer_stages = len(decoder_config.input_hidden_sizes)
+        decoder_upsampling_ratios = list(reversed(config.downsampling_ratios))
+        decoder_transformer_first = not config.transformer_first
+        decoder_input_hidden_sizes = list(reversed(config.output_hidden_sizes))
+        decoder_output_hidden_sizes = list(reversed(config.input_hidden_sizes))
+        decoder_hidden_sizes = list(reversed(config.hidden_sizes))
+        decoder_num_attention_heads = list(reversed(config.num_attention_heads))
+        decoder_num_hidden_layers = list(reversed(config.num_hidden_layers))
+        decoder_intermediate_sizes = list(reversed(config.intermediate_sizes))
+        num_decoder_patch_stages = len(decoder_upsampling_ratios)
+        num_decoder_transformer_stages = len(decoder_input_hidden_sizes)
 
         for index in range(max(num_decoder_patch_stages, num_decoder_transformer_stages)):
-            if not decoder_config.transformer_first and index < num_decoder_patch_stages:
+            if not decoder_transformer_first and index < num_decoder_patch_stages:
                 self.decoder.append(
                     MossAudioTokenizerPatchedPretransform(
-                        sampling_ratio=decoder_config.upsampling_ratios[index],
+                        sampling_ratio=decoder_upsampling_ratios[index],
                         is_downsample=False,
                     )
                 )
@@ -783,21 +789,21 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             if index < num_decoder_transformer_stages:
                 self.decoder.append(
                     MossAudioTokenizerProjectedTransformer(
-                        input_hidden_size=decoder_config.input_hidden_sizes[index],
-                        output_hidden_size=decoder_config.output_hidden_sizes[index],
-                        hidden_size=decoder_config.hidden_sizes[index],
-                        num_attention_heads=decoder_config.num_attention_heads[index],
-                        num_hidden_layers=decoder_config.num_hidden_layers[index],
-                        intermediate_size=decoder_config.intermediate_sizes[index],
-                        layer_scale_init_value=decoder_config.layer_scale_init_value,
+                        input_hidden_size=decoder_input_hidden_sizes[index],
+                        output_hidden_size=decoder_output_hidden_sizes[index],
+                        hidden_size=decoder_hidden_sizes[index],
+                        num_attention_heads=decoder_num_attention_heads[index],
+                        num_hidden_layers=decoder_num_hidden_layers[index],
+                        intermediate_size=decoder_intermediate_sizes[index],
+                        layer_scale_init_value=config.layer_scale_init_value,
                         context=int(current_frame_rate * self.config.sliding_window_duration),
                     )
                 )
 
-            if decoder_config.transformer_first and index < num_decoder_patch_stages:
+            if decoder_transformer_first and index < num_decoder_patch_stages:
                 self.decoder.append(
                     MossAudioTokenizerPatchedPretransform(
-                        sampling_ratio=decoder_config.upsampling_ratios[index],
+                        sampling_ratio=decoder_upsampling_ratios[index],
                         is_downsample=False,
                     )
                 )
