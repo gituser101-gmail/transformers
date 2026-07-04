@@ -34,6 +34,7 @@ if is_torch_available():
         MossTTSDelayModel,
         MossTTSDelayProcessor,
     )
+    from transformers.models.moss_tts_delay.convert_moss_tts_delay_to_hf import convert_config
 
 
 class MossTTSDelayModelTester:
@@ -42,16 +43,16 @@ class MossTTSDelayModelTester:
         parent,
         batch_size=2,
         seq_length=5,
-        n_vq=2,
-        audio_vocab_size=16,
+        num_codebooks=2,
+        codebook_size=16,
         text_vocab_size=99,
         hidden_size=32,
     ):
         self.parent = parent
         self.batch_size = batch_size
         self.seq_length = seq_length
-        self.n_vq = n_vq
-        self.audio_vocab_size = audio_vocab_size
+        self.num_codebooks = num_codebooks
+        self.codebook_size = codebook_size
         self.text_vocab_size = text_vocab_size
         self.hidden_size = hidden_size
 
@@ -68,9 +69,9 @@ class MossTTSDelayModelTester:
                 "use_cache": True,
                 "tie_word_embeddings": False,
             },
-            n_vq=self.n_vq,
-            audio_vocab_size=self.audio_vocab_size,
-            audio_pad_code=self.audio_vocab_size,
+            num_codebooks=self.num_codebooks,
+            codebook_size=self.codebook_size,
+            codebook_pad_token_id=self.codebook_size,
             pad_token_id=0,
             im_start_token_id=1,
             im_end_token_id=2,
@@ -91,8 +92,8 @@ class MossTTSDelayModelTester:
         )
         audio_ids = torch.randint(
             low=0,
-            high=config.audio_vocab_size,
-            size=(self.batch_size, self.seq_length, config.n_vq),
+            high=config.codebook_size,
+            size=(self.batch_size, self.seq_length, config.num_codebooks),
             device=torch_device,
         )
         input_ids = torch.cat([text_ids, audio_ids], dim=-1)
@@ -124,13 +125,56 @@ class MossTTSDelayModelTest(unittest.TestCase):
         self.assertEqual(config.language_config.model_type, "qwen3")
         self.assertEqual(config.hidden_size, config.language_config.hidden_size)
         self.assertEqual(config.vocab_size, config.language_config.vocab_size)
+        self.assertEqual(config.num_codebooks, self.model_tester.num_codebooks)
+        self.assertEqual(config.codebook_size, self.model_tester.codebook_size)
+        self.assertEqual(config.codebook_pad_token_id, self.model_tester.codebook_size)
+        config_dict = config.to_dict()
+        self.assertIn("num_codebooks", config_dict)
+        self.assertIn("codebook_size", config_dict)
+        self.assertIn("codebook_pad_token_id", config_dict)
+        self.assertNotIn("n_vq", config_dict)
+        self.assertNotIn("audio_vocab_size", config_dict)
+        self.assertNotIn("audio_pad_code", config_dict)
+
+    def test_convert_config_renames_original_keys(self):
+        config = convert_config(
+            {
+                "language_config": {
+                    "vocab_size": self.model_tester.text_vocab_size,
+                    "hidden_size": self.model_tester.hidden_size,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                },
+                "n_vq": 3,
+                "audio_vocab_size": 17,
+                "audio_pad_code": 17,
+                "pad_token_id": 0,
+                "im_start_token_id": 1,
+                "im_end_token_id": 2,
+                "audio_start_token_id": 3,
+                "audio_end_token_id": 4,
+                "audio_user_slot_token_id": 5,
+                "audio_assistant_gen_slot_token_id": 6,
+                "audio_assistant_delay_slot_token_id": 7,
+            }
+        )
+
+        self.assertEqual(config.num_codebooks, 3)
+        self.assertEqual(config.codebook_size, 17)
+        self.assertEqual(config.codebook_pad_token_id, 17)
+        config_dict = config.to_dict()
+        self.assertNotIn("n_vq", config_dict)
+        self.assertNotIn("audio_vocab_size", config_dict)
+        self.assertNotIn("audio_pad_code", config_dict)
 
     def test_model_from_config(self):
         config = self.model_tester.get_config()
         model = MossTTSDelayModel(config).to(torch_device).eval()
         self.assertIsInstance(model, MossTTSDelayModel)
-        self.assertEqual(len(model.emb_ext), config.n_vq)
-        self.assertEqual(len(model.lm_heads), config.n_vq + 1)
+        self.assertEqual(len(model.emb_ext), config.num_codebooks)
+        self.assertEqual(len(model.lm_heads), config.num_codebooks + 1)
 
     def test_forward(self):
         config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs()
@@ -139,7 +183,7 @@ class MossTTSDelayModelTest(unittest.TestCase):
         with torch.no_grad():
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
 
-        self.assertEqual(len(outputs.logits), config.n_vq + 1)
+        self.assertEqual(len(outputs.logits), config.num_codebooks + 1)
         self.assertEqual(
             outputs.logits[0].shape,
             (self.model_tester.batch_size, self.model_tester.seq_length, config.vocab_size),
@@ -147,7 +191,7 @@ class MossTTSDelayModelTest(unittest.TestCase):
         for logits in outputs.logits[1:]:
             self.assertEqual(
                 logits.shape,
-                (self.model_tester.batch_size, self.model_tester.seq_length, config.audio_vocab_size + 1),
+                (self.model_tester.batch_size, self.model_tester.seq_length, config.codebook_size + 1),
             )
 
     def test_forward_with_labels(self):
@@ -158,15 +202,15 @@ class MossTTSDelayModelTest(unittest.TestCase):
         outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
 
         self.assertIsNotNone(outputs.loss)
-        self.assertEqual(outputs.all_sum_losses.shape, (self.model_tester.batch_size, config.n_vq + 1))
-        self.assertEqual(outputs.all_token_nums.shape, (self.model_tester.batch_size, config.n_vq + 1))
-        self.assertEqual(outputs.channel_losses.shape, (config.n_vq + 1,))
+        self.assertEqual(outputs.all_sum_losses.shape, (self.model_tester.batch_size, config.num_codebooks + 1))
+        self.assertEqual(outputs.all_token_nums.shape, (self.model_tester.batch_size, config.num_codebooks + 1))
+        self.assertEqual(outputs.channel_losses.shape, (config.num_codebooks + 1,))
 
     def test_forward_with_channelwise_loss_weight(self):
         config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs()
         model = MossTTSDelayModel(config).to(torch_device).eval()
         labels = self.model_tester.create_labels(input_ids)
-        weights = [1.0] + [0.5] * config.n_vq
+        weights = [1.0] + [0.5] * config.num_codebooks
 
         outputs = model(
             input_ids=input_ids,
@@ -249,17 +293,17 @@ class MossTTSDelayIntegrationTest(unittest.TestCase):
         expected_text_input_suffix = torch.tensor(
             [624, 522, 872, 17740, 29, 151645, 198, 151644, 77091, 198], device=inputs.input_ids.device
         )
-        self.assertEqual(inputs.input_ids.shape, (1, 64, config.n_vq + 1))
+        self.assertEqual(inputs.input_ids.shape, (1, 64, config.num_codebooks + 1))
         torch.testing.assert_close(inputs.input_ids[0, :10, 0], expected_text_input_prefix)
         torch.testing.assert_close(inputs.input_ids[0, -10:, 0], expected_text_input_suffix)
 
         with torch.no_grad():
             outputs = model(**inputs)
 
-        self.assertEqual(len(outputs.logits), config.n_vq + 1)
+        self.assertEqual(len(outputs.logits), config.num_codebooks + 1)
         self.assertEqual(outputs.logits[0].shape[:2], inputs.input_ids.shape[:2])
         self.assertEqual(outputs.logits[0].shape[-1], config.vocab_size)
-        self.assertEqual(outputs.logits[1].shape[-1], config.audio_vocab_size + 1)
+        self.assertEqual(outputs.logits[1].shape[-1], config.codebook_size + 1)
         self.assertTrue(torch.isfinite(outputs.logits[0][..., :10]).all().item())
 
         expected_text_argmax = torch.tensor(
@@ -311,5 +355,5 @@ class MossTTSDelayIntegrationTest(unittest.TestCase):
         )
 
         self.assertEqual(start_length, 0)
-        self.assertEqual(generated_ids.shape, (4, config.n_vq + 1))
+        self.assertEqual(generated_ids.shape, (4, config.num_codebooks + 1))
         torch.testing.assert_close(generated_ids, expected_generated_ids)

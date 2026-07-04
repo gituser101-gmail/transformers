@@ -40,7 +40,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model (Qwen3).
         initializer_range (`float`, *optional*, defaults to 0.02):
             The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
-        n_vq (`int`, *optional*, defaults to 32):
+        num_codebooks (`int`, *optional*, defaults to 32):
             Number of additional VQ (Vector Quantization) heads/channels for audio.
             Determines the number of codebooks used in the audio representation.
         pad_token_id (`int`, *optional*, defaults to 151643):
@@ -49,7 +49,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Token id used to mark the beginning of a chat message.
         im_end_token_id (`int`, *optional*, defaults to 151645):
             Token id used to mark the end of a chat message.
-        audio_vocab_size (`int`, *optional*, defaults to 1024):
+        codebook_size (`int`, *optional*, defaults to 1024):
             Vocabulary size for the audio tokens (codebooks 1 to N).
         audio_user_slot_token_id (`int`, *optional*, defaults to 151654):
             The specific token ID used as a placeholder/slot for user-side audio inputs in the prompt.
@@ -63,8 +63,8 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Special token ID used to denote the start of an audio sequence in the stream.
         audio_end_token_id (`int`, *optional*, defaults to 151653):
             Special token ID used to denote the end of an audio sequence (EOS for audio).
-        audio_pad_code (`int`, *optional*, defaults to 1024):
-            The padding value used within the audio VQ codebooks. Typically equals `audio_vocab_size`.
+        codebook_pad_token_id (`int`, *optional*, defaults to 1024):
+            The padding value used within the audio VQ codebooks. Typically equals `codebook_size`.
         sampling_rate (`int`, *optional*, defaults to 24000):
             Audio sampling rate used by the processor and audio tokenizer.
     """
@@ -77,17 +77,17 @@ class MossTTSDelayConfig(PreTrainedConfig):
         self,
         language_config: Qwen3Config | dict | None = None,
         initializer_range: float = 0.02,
-        n_vq: int = 32,
+        num_codebooks: int = 32,
         pad_token_id: int = 151643,
         im_start_token_id: int = 151644,
         im_end_token_id: int = 151645,
-        audio_vocab_size: int = 1024,
+        codebook_size: int = 1024,
         audio_user_slot_token_id: int = 151654,
         audio_assistant_gen_slot_token_id: int = 151656,
         audio_assistant_delay_slot_token_id: int = 151662,
         audio_start_token_id: int = 151652,
         audio_end_token_id: int = 151653,
-        audio_pad_code: int = 1024,
+        codebook_pad_token_id: int = 1024,
         sampling_rate: int = 24000,
         **kwargs,
     ):
@@ -96,7 +96,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model.
         initializer_range (`float`, *optional*, defaults to 0.02):
             Standard deviation used to initialize weights.
-        n_vq (`int`, *optional*, defaults to 32):
+        num_codebooks (`int`, *optional*, defaults to 32):
             Number of audio VQ codebook channels.
         pad_token_id (`int`, *optional*, defaults to 151643):
             Padding token id for the text channel.
@@ -104,7 +104,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Token id used to mark the beginning of a chat message.
         im_end_token_id (`int`, *optional*, defaults to 151645):
             Token id used to mark the end of a chat message.
-        audio_vocab_size (`int`, *optional*, defaults to 1024):
+        codebook_size (`int`, *optional*, defaults to 1024):
             Vocabulary size for each audio codebook.
         audio_user_slot_token_id (`int`, *optional*, defaults to 151654):
             Placeholder token id for user-side audio inputs.
@@ -116,7 +116,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Token id that marks the start of an audio segment.
         audio_end_token_id (`int`, *optional*, defaults to 151653):
             Token id that marks the end of an audio segment.
-        audio_pad_code (`int`, *optional*, defaults to 1024):
+        codebook_pad_token_id (`int`, *optional*, defaults to 1024):
             Padding code used in audio VQ channels.
         sampling_rate (`int`, *optional*, defaults to 24000):
             Audio sampling rate used by the processor and audio tokenizer.
@@ -129,14 +129,14 @@ class MossTTSDelayConfig(PreTrainedConfig):
             self.language_config = language_config
 
         self.initializer_range = initializer_range
-        self.n_vq = n_vq
-        self.audio_vocab_size = audio_vocab_size
+        self.num_codebooks = num_codebooks
+        self.codebook_size = codebook_size
         self.audio_user_slot_token_id = audio_user_slot_token_id
         self.audio_assistant_gen_slot_token_id = audio_assistant_gen_slot_token_id
         self.audio_assistant_delay_slot_token_id = audio_assistant_delay_slot_token_id
         self.audio_start_token_id = audio_start_token_id
         self.audio_end_token_id = audio_end_token_id
-        self.audio_pad_code = audio_pad_code
+        self.codebook_pad_token_id = codebook_pad_token_id
         self.sampling_rate = sampling_rate
 
         self.hidden_size = self.language_config.hidden_size

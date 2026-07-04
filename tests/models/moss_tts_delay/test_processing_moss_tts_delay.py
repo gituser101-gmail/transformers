@@ -128,9 +128,9 @@ class MossTTSDelayProcessorTest(unittest.TestCase):
                 "num_attention_heads": 4,
                 "num_key_value_heads": 4,
             },
-            n_vq=2,
-            audio_vocab_size=16,
-            audio_pad_code=16,
+            num_codebooks=2,
+            codebook_size=16,
+            codebook_pad_token_id=16,
             pad_token_id=0,
             im_start_token_id=1,
             im_end_token_id=2,
@@ -186,7 +186,7 @@ class MossTTSDelayProcessorTest(unittest.TestCase):
         content = processor._replace_audio_placeholders(
             content="before <|audio|> after",
             lengths=[2],
-            n_vq=2,
+            num_codebooks=2,
             gen_slot_token="<|audio_user_slot|>",
             delay_slot_token="<|audio_user_slot|>",
             audio_start_token="<|audio_start|>",
@@ -205,7 +205,7 @@ class MossTTSDelayProcessorTest(unittest.TestCase):
         self.assertIn("input_ids", output)
         self.assertIn("attention_mask", output)
         self.assertEqual(output["input_ids"].shape[0], 1)
-        self.assertEqual(output["input_ids"].shape[-1], processor.model_config.n_vq + 1)
+        self.assertEqual(output["input_ids"].shape[-1], processor.model_config.num_codebooks + 1)
         self.assertEqual(output["attention_mask"].dtype, torch.bool)
 
     def test_audio_tokenizer_accepts_moss_audio_tokenizer_model(self):
@@ -240,7 +240,7 @@ class MossTTSDelayProcessorTest(unittest.TestCase):
         codes = processor.encode_audios_from_wav(
             [torch.ones(1, 5, device=torch_device), torch.ones(1, 8, device=torch_device)],
             sampling_rate=int(processor.model_config.sampling_rate),
-            n_vq=2,
+            num_codebooks=2,
         )
 
         self.assertEqual(audio_tokenizer.seen_input_values_shape, (2, 1, 8))
