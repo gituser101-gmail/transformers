@@ -260,25 +260,6 @@ class MossAudioTokenizerRotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-def _create_rope_config(
-    hidden_size: int,
-    num_attention_heads: int,
-    max_position_embeddings: int,
-    rope_parameters: RopeParameters | dict | None,
-) -> PreTrainedConfig:
-    rope_parameters = dict(rope_parameters or {})
-    rope_parameters.setdefault("rope_type", rope_parameters.get("type", "default"))
-    rope_parameters.setdefault("rope_theta", 10000.0)
-
-    return PreTrainedConfig(
-        hidden_size=hidden_size,
-        num_attention_heads=num_attention_heads,
-        head_dim=hidden_size // num_attention_heads,
-        max_position_embeddings=max_position_embeddings,
-        rope_parameters=rope_parameters,
-    )
-
-
 @dataclass
 class MHAState(StreamingState):
     kv_cache: DynamicSlidingWindowLayer
@@ -551,6 +532,25 @@ class MossAudioTokenizerTransformerLayer(StreamingModule):
         x = self._sa_block(x)
         x = self._ff_block(x)
         return x
+
+
+def _create_rope_config(
+    hidden_size: int,
+    num_attention_heads: int,
+    max_position_embeddings: int,
+    rope_parameters: RopeParameters | dict | None,
+) -> PreTrainedConfig:
+    rope_parameters = dict(rope_parameters or {})
+    rope_parameters.setdefault("rope_type", rope_parameters.get("type", "default"))
+    rope_parameters.setdefault("rope_theta", 10000.0)
+
+    return PreTrainedConfig(
+        hidden_size=hidden_size,
+        num_attention_heads=num_attention_heads,
+        head_dim=hidden_size // num_attention_heads,
+        max_position_embeddings=max_position_embeddings,
+        rope_parameters=rope_parameters,
+    )
 
 
 class MossAudioTokenizerTransformer(StreamingModule):

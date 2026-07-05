@@ -199,7 +199,25 @@ class MossAudioTokenizerLayerScale(nn.Module):
 
 
 class MossAudioTokenizerRotaryEmbedding(LlamaRotaryEmbedding):
-    pass
+    def __init__(self, config: PreTrainedConfig, device=None):
+        super().__init__(config, device=device)
+
+    @staticmethod
+    def compute_default_rope_parameters(
+        config: PreTrainedConfig | None = None,
+        device: torch.device | None = None,
+        seq_len: int | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        base = config.rope_parameters["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+
+        # Compute the inverse frequencies
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim)
+        )
+        return inv_freq, attention_factor
 
 
 def _create_rope_config(
@@ -261,7 +279,7 @@ class MossAudioTokenizerAttention(LlamaAttention):
         self.hidden_size = hidden_size
         self.context = context
         self.rope = rope
-        self.num_heads = num_attention_heads
+        self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_attention_heads
         self.num_key_value_groups = 1
         self.head_dim = hidden_size // num_attention_heads
@@ -339,7 +357,7 @@ class MossAudioTokenizerAttention(LlamaAttention):
             offset = state.offset
 
         projected = self.in_proj(query)
-        projected = projected.reshape(B, T, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        projected = projected.reshape(B, T, 3, self.num_attention_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = projected[0], projected[1], projected[2]
 
         position_ids = offset.view(B, 1) + torch.arange(T, device=query.device).view(1, -1)
