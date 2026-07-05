@@ -20,6 +20,22 @@ rendered properly in your Markdown viewer.
 [MOSS-Audio-Tokenizer](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer) is the neural audio codec used by
 MOSS-TTS. It encodes waveforms into discrete audio codebook tokens and decodes those tokens back into waveform audio.
 
+## Checkpoint conversion
+
+The original OpenMOSS checkpoint uses its native config and weight names. Convert it to the Transformers format before
+loading it with [`AutoModelForAudioTokenization`].
+
+```bash
+export PYTHONPATH="$PWD/src"
+
+python src/transformers/models/moss_audio_tokenizer/convert_moss_audio_tokenizer_to_hf.py \
+  --input_path_or_repo OpenMOSS-Team/MOSS-Audio-Tokenizer \
+  --output_dir /path/to/moss-audio-tokenizer-hf
+```
+
+The examples below use the converted local path. Replace it with a Hub repo id if you have pushed the converted
+checkpoint.
+
 ## Single audio
 
 ```python
@@ -29,7 +45,7 @@ from scipy.io.wavfile import write
 from transformers import AutoFeatureExtractor, AutoModelForAudioTokenization
 
 
-model_id = "OpenMOSS-Team/MOSS-Audio-Tokenizer"
+model_id = "/path/to/moss-audio-tokenizer-hf"
 feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
 model = AutoModelForAudioTokenization.from_pretrained(model_id, dtype="auto", device_map="auto")
 
@@ -39,9 +55,8 @@ audio = dataset[0]["audio"]["array"]
 inputs = feature_extractor(audio, sampling_rate=feature_extractor.sampling_rate, return_tensors="pt").to(model.device)
 
 encoded = model.encode(**inputs, return_dict=True)
-codes_mask = torch.arange(encoded.audio_codes.shape[-1], device=model.device)[None, :] < encoded.audio_codes_lengths[
-    :, None
-]
+code_positions = torch.arange(encoded.audio_codes.shape[-1], device=encoded.audio_codes.device)
+codes_mask = code_positions[None, :] < encoded.audio_codes_lengths[:, None]
 decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, return_dict=True)
 
 audio_length = int(decoded.audio_lengths[0])
@@ -56,9 +71,8 @@ audios = [dataset[i]["audio"]["array"] for i in range(2)]
 inputs = feature_extractor(audios, sampling_rate=feature_extractor.sampling_rate, return_tensors="pt").to(model.device)
 
 encoded = model.encode(**inputs, return_dict=True)
-codes_mask = torch.arange(encoded.audio_codes.shape[-1], device=model.device)[None, :] < encoded.audio_codes_lengths[
-    :, None
-]
+code_positions = torch.arange(encoded.audio_codes.shape[-1], device=encoded.audio_codes.device)
+codes_mask = code_positions[None, :] < encoded.audio_codes_lengths[:, None]
 decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, return_dict=True)
 
 first_length = int(decoded.audio_lengths[0])
@@ -69,14 +83,15 @@ second_reconstruction = decoded.audio[1, 0, :second_length]
 
 ## Fewer Quantizers
 
-Decode with fewer residual quantizers to trade reconstruction quality for a lower bitrate.
+Use fewer residual quantizers to trade reconstruction quality for a lower bitrate. The full codec depth is stored in
+`config.quantizer_config.n_codebooks`; `num_quantizers` selects how many quantizers to use for a specific encode or
+decode call.
 
 ```python
 encoded = model.encode(**inputs, num_quantizers=8, return_dict=True)
-codes_mask = torch.arange(encoded.audio_codes.shape[-1], device=model.device)[None, :] < encoded.audio_codes_lengths[
-    :, None
-]
-decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, return_dict=True)
+code_positions = torch.arange(encoded.audio_codes.shape[-1], device=encoded.audio_codes.device)
+codes_mask = code_positions[None, :] < encoded.audio_codes_lengths[:, None]
+decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, num_quantizers=8, return_dict=True)
 ```
 
 ## Streaming Chunks
@@ -93,9 +108,8 @@ single_inputs = feature_extractor(
 ).to(model.device)
 
 encoded = model.encode(**single_inputs, chunk_duration=0.08, return_dict=True)
-codes_mask = torch.arange(encoded.audio_codes.shape[-1], device=model.device)[None, :] < encoded.audio_codes_lengths[
-    :, None
-]
+code_positions = torch.arange(encoded.audio_codes.shape[-1], device=encoded.audio_codes.device)
+codes_mask = code_positions[None, :] < encoded.audio_codes_lengths[:, None]
 decoded = model.decode(encoded.audio_codes, padding_mask=codes_mask, chunk_duration=0.08, return_dict=True)
 ```
 
