@@ -32,6 +32,7 @@ if is_torch_available():
     import torch
 
     from transformers import MossAudioTokenizerModel
+    from transformers.models.moss_audio_tokenizer.convert_moss_audio_tokenizer_to_hf import _rename_state_dict_key
     from transformers.models.moss_audio_tokenizer.modeling_moss_audio_tokenizer import MossAudioTokenizerTransformer
 
 
@@ -165,6 +166,16 @@ class MossAudioTokenizerModelTest(unittest.TestCase):
             loaded_feature_extractor = AutoFeatureExtractor.from_pretrained(tmp_dir)
         self.assertIsInstance(loaded_feature_extractor, MossAudioTokenizerFeatureExtractor)
         self.assertIsInstance(AutoModelForAudioTokenization.from_config(config), MossAudioTokenizerModel)
+
+    def test_convert_state_dict_renames_attention_projection_lists(self):
+        self.assertEqual(
+            _rename_state_dict_key("encoder.1.transformer.layers.0.self_attn.in_projs.0.weight"),
+            "encoder.1.transformer.layers.0.self_attn.in_proj.weight",
+        )
+        self.assertEqual(
+            _rename_state_dict_key("encoder.1.transformer.layers.0.self_attn.out_projs.0.weight"),
+            "encoder.1.transformer.layers.0.self_attn.out_proj.weight",
+        )
 
     def test_save_load(self):
         config = get_moss_audio_tokenizer_config()

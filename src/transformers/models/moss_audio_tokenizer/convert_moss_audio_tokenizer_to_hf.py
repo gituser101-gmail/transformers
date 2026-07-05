@@ -42,6 +42,8 @@ STATE_DICT_MAPPING = {
     r"\.weight_v$": r".parametrizations.weight.original1",
     r"\.alpha$": r".weight",
     r"\.in_proj_weight$": r".in_proj.weight",
+    r"\.in_projs\.0\.weight$": r".in_proj.weight",
+    r"\.out_projs\.0\.weight$": r".out_proj.weight",
 }
 # fmt: on
 
