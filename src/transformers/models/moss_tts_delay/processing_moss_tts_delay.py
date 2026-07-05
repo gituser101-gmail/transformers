@@ -415,7 +415,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         conversations = args[0] if len(args) > 0 else kwargs.pop("conversations")
         mode: str = kwargs.pop("mode", "generation")
         apply_chat_template: bool = kwargs.pop("apply_chat_template", True)
-        num_codebooks: int | None = kwargs.pop("num_codebooks", None)
+        n_codebooks: int | None = kwargs.pop("n_codebooks", None)
 
         # Common ProcessorMixin kwargs that we ignore because we always return torch tensors.
         kwargs.pop("return_tensors", None)
@@ -491,9 +491,9 @@ class MossTTSDelayProcessor(ProcessorMixin):
 
                     for idx, item in enumerate(raw_audio_items):
                         if isinstance(item, torch.Tensor):
-                            if num_codebooks is not None and item.shape[1] != num_codebooks:
+                            if n_codebooks is not None and item.shape[1] != n_codebooks:
                                 raise RuntimeError(
-                                    "`audio_codes` num_codebooks does not match the `num_codebooks` argument. Set `num_codebooks=None` if the audio is already tokenized."
+                                    "`audio_codes` n_codebooks does not match the `n_codebooks` argument. Set `n_codebooks=None` if the audio is already tokenized."
                                 )
                             encoded_items[idx] = item
                             continue
@@ -506,7 +506,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
                         raise TypeError("Each audio item must be a torch.Tensor of codes or a path-like string.")
 
                     if len(paths) > 0:
-                        encoded_from_paths = self.encode_audios_from_path(paths, num_codebooks)
+                        encoded_from_paths = self.encode_audios_from_path(paths, n_codebooks)
                         if len(encoded_from_paths) != len(paths):
                             raise RuntimeError("encode_audios_from_path returned an unexpected number of items.")
                         for pos, codes in zip(path_positions, encoded_from_paths):
@@ -595,7 +595,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         attention_mask[~other_channel_mask] = 1
         attention_mask = attention_mask.bool()
         return {
-            "input_ids": pad_input_ids,  # [batch_size, seqlen, num_codebooks]
+            "input_ids": pad_input_ids,  # [batch_size, seqlen, n_codebooks]
             "attention_mask": attention_mask,
         }
 
@@ -603,14 +603,14 @@ class MossTTSDelayProcessor(ProcessorMixin):
     def _replace_audio_placeholders(
         content: str,
         lengths: list[int],
-        num_codebooks: int,
+        n_codebooks: int,
         gen_slot_token: str,
         delay_slot_token: str,
         audio_start_token: str,
         audio_end_token: str,
     ) -> str:
-        if num_codebooks < 1:
-            raise ValueError(f"num_codebooks must be >= 1, got {num_codebooks}")
+        if n_codebooks < 1:
+            raise ValueError(f"n_codebooks must be >= 1, got {n_codebooks}")
 
         num_placeholders = content.count(AUDIO_PLACEHOLDER)
         if num_placeholders != len(lengths):
@@ -625,7 +625,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
             if length == 0:
                 return f"{audio_start_token}{audio_end_token}"
 
-            step_tokens = gen_slot_token * length + (delay_slot_token * (num_codebooks - 1))
+            step_tokens = gen_slot_token * length + (delay_slot_token * (n_codebooks - 1))
             return f"{audio_start_token}{step_tokens}{audio_end_token}"
 
         lengths_iter = iter(lengths)
@@ -715,16 +715,16 @@ class MossTTSDelayProcessor(ProcessorMixin):
             audio_delay_slot_token = self.audio_assistant_delay_slot_token
 
         if len(audio_codes_list):
-            num_codebooks = audio_codes_list[0].shape[1]
+            n_codebooks = audio_codes_list[0].shape[1]
         else:
-            num_codebooks = self.model_config.num_codebooks
+            n_codebooks = self.model_config.n_codebooks
 
         if len(audio_codes_list) > 1 and AUDIO_PLACEHOLDER in content:
             content, audio_codes_list = self._merge_consecutive_audio_placeholders(content, audio_codes_list)
         content = self._replace_audio_placeholders(
             content=content,
             lengths=[len(audio_codes) for audio_codes in audio_codes_list],
-            num_codebooks=num_codebooks,
+            n_codebooks=n_codebooks,
             gen_slot_token=audio_gen_slot_token,
             delay_slot_token=audio_delay_slot_token,
             audio_start_token=self.audio_start_token,
@@ -743,7 +743,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         delay_audio_codes_list = []
         if len(audio_codes_list) == 0:
             delay_audio_codes_list = torch.full(
-                (len(text_codes), num_codebooks),
+                (len(text_codes), n_codebooks),
                 self.model_config.codebook_pad_token_id,
                 device=text_codes.device,
                 dtype=text_codes.dtype,
@@ -757,7 +757,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
                 audio_end_idx = int(audio_end_idx_t.item())
                 delay_audio_codes = self.apply_delay_pattern(audio_codes, self.model_config.codebook_pad_token_id)
                 pad_codes = torch.full(
-                    (audio_start_idx - prefix_idx + 1, num_codebooks),
+                    (audio_start_idx - prefix_idx + 1, n_codebooks),
                     self.model_config.codebook_pad_token_id,
                     device=audio_codes.device,
                     dtype=audio_codes.dtype,
@@ -766,11 +766,11 @@ class MossTTSDelayProcessor(ProcessorMixin):
                 prefix_idx = audio_end_idx
 
             if truncation:
-                delay_audio_codes_list[-1] = delay_audio_codes_list[-1][: -(num_codebooks - 1), :]
+                delay_audio_codes_list[-1] = delay_audio_codes_list[-1][: -(n_codebooks - 1), :]
             else:
                 last_audio_end_idx = int(audio_end_indices[-1].item())
                 pad_codes = torch.full(
-                    (len(text_codes) - last_audio_end_idx, num_codebooks),
+                    (len(text_codes) - last_audio_end_idx, n_codebooks),
                     self.model_config.codebook_pad_token_id,
                     device=audio_codes_list[0].device,
                     dtype=audio_codes_list[0].dtype,
@@ -811,7 +811,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         return normalize_audio_segments(text)
 
     def _parse_audio_codes(self, start_length, audio_codes):
-        # De-delay back to [T', num_codebooks]
+        # De-delay back to [T', n_codebooks]
         audio_codes = self.apply_de_delay_pattern(audio_codes)
 
         # Rows that are all pad are separators between real audio segments.
@@ -910,7 +910,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         self,
         wav_list: list[torch.Tensor],
         sampling_rate: int,
-        num_codebooks: int | None = None,
+        n_codebooks: int | None = None,
     ):
         if self.audio_tokenizer is None:
             raise RuntimeError("audio_tokenizer is not set on processor.")
@@ -948,7 +948,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
         enc = audio_tokenizer.encode(
             audio_inputs["input_values"],
             padding_mask=audio_inputs["padding_mask"].to(torch.bool),
-            num_quantizers=num_codebooks,
+            num_quantizers=n_codebooks,
             return_dict=True,
         )
         audio_codes = enc.audio_codes
@@ -966,7 +966,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
             codes_list.append(codes_i)
         return codes_list
 
-    def encode_audios_from_path(self, wav_path_list: str | list[str], num_codebooks: int | None = None):
+    def encode_audios_from_path(self, wav_path_list: str | list[str], n_codebooks: int | None = None):
         if isinstance(wav_path_list, str):
             wav_path_list = [wav_path_list]
 
@@ -987,7 +987,7 @@ class MossTTSDelayProcessor(ProcessorMixin):
                 )
             wav_list.append(wav)
 
-        return self.encode_audios_from_wav(wav_list, target_sr, num_codebooks)
+        return self.encode_audios_from_wav(wav_list, target_sr, n_codebooks)
 
     def decode_audio_codes(self, audio_tokens_list: torch.Tensor | list[torch.Tensor]):
         if self.audio_tokenizer is None:

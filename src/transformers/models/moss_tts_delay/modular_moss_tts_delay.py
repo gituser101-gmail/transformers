@@ -62,7 +62,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model (Qwen3).
         initializer_range (`float`, *optional*, defaults to 0.02):
             The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
-        num_codebooks (`int`, *optional*, defaults to 32):
+        n_codebooks (`int`, *optional*, defaults to 32):
             Number of additional VQ (Vector Quantization) heads/channels for audio.
             Determines the number of codebooks used in the audio representation.
         pad_token_id (`int`, *optional*, defaults to 151643):
@@ -99,7 +99,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
         self,
         language_config: Qwen3Config | dict | None = None,
         initializer_range: float = 0.02,
-        num_codebooks: int = 32,
+        n_codebooks: int = 32,
         pad_token_id: int = 151643,
         im_start_token_id: int = 151644,
         im_end_token_id: int = 151645,
@@ -118,7 +118,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model.
         initializer_range (`float`, *optional*, defaults to 0.02):
             Standard deviation used to initialize weights.
-        num_codebooks (`int`, *optional*, defaults to 32):
+        n_codebooks (`int`, *optional*, defaults to 32):
             Number of audio VQ codebook channels.
         pad_token_id (`int`, *optional*, defaults to 151643):
             Padding token id for the text channel.
@@ -151,7 +151,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             self.language_config = language_config
 
         self.initializer_range = initializer_range
-        self.num_codebooks = num_codebooks
+        self.n_codebooks = n_codebooks
         self.codebook_size = codebook_size
         self.audio_user_slot_token_id = audio_user_slot_token_id
         self.audio_assistant_gen_slot_token_id = audio_assistant_gen_slot_token_id
@@ -280,13 +280,13 @@ class MossTTSDelayOutputWithPast(ModelOutput):
     Args:
         loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
             Weighted sum of channel losses.
-        all_sum_losses (`torch.FloatTensor` of shape `(batch_size, num_codebooks + 1)`, *optional*):
+        all_sum_losses (`torch.FloatTensor` of shape `(batch_size, n_codebooks + 1)`, *optional*):
             Sum of losses for each sample and each channel before averaging.
         all_token_nums (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             Number of non-masked tokens per sample.
         sample_losses (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
             Loss per sample.
-        channel_losses (`torch.FloatTensor` of shape `(num_codebooks + 1,)`, *optional*):
+        channel_losses (`torch.FloatTensor` of shape `(n_codebooks + 1,)`, *optional*):
             Loss per channel (text head + vq heads).
         logits (`List[torch.FloatTensor]`, *optional*):
             List of prediction scores from each head.
@@ -394,7 +394,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         # Note: input_ids[..., 0] uses Qwen's embedding.
         # input_ids[..., 1:] use these extensions.
         self.emb_ext = nn.ModuleList()
-        for vq_idx in range(self.config.num_codebooks):
+        for vq_idx in range(self.config.n_codebooks):
             # Add +1 for potential padding/special tokens logic if strictly required by upstream data prep
             self.emb_ext.append(
                 nn.Embedding(self.config.codebook_size + 1, config.language_config.hidden_size, padding_idx=None)
@@ -406,7 +406,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         self.lm_heads = nn.ModuleList(
             [nn.Linear(config.language_config.hidden_size, config.language_config.vocab_size, bias=False)]
         )
-        for vq_idx in range(self.config.num_codebooks):
+        for vq_idx in range(self.config.n_codebooks):
             self.lm_heads.append(
                 nn.Linear(config.language_config.hidden_size, self.config.codebook_size + 1, bias=False)
             )
@@ -423,7 +423,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         Computes the combined embeddings from text and multiple audio VQ channels.
 
         Args:
-            input_ids: Shape (Batch, Seq_Len, 1 + num_codebooks)
+            input_ids: Shape (Batch, Seq_Len, 1 + n_codebooks)
         """
         if input_ids is None:
             return self.language_model.get_input_embeddings()
@@ -466,10 +466,10 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
     ) -> tuple | MossTTSDelayOutputWithPast:
         r"""
         Args:
-            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, 1 + num_codebooks)`):
+            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, 1 + n_codebooks)`):
                 Indices of input sequence tokens in the vocabulary.
                 Dimension 2 contains: [Text/Semantics, VQ_0, VQ_1, ..., VQ_N].
-            labels (`torch.LongTensor` of shape `(batch_size, sequence_length, 1 + num_codebooks)`, *optional*):
+            labels (`torch.LongTensor` of shape `(batch_size, sequence_length, 1 + n_codebooks)`, *optional*):
                 Labels for computing the masked language modeling loss.
             channelwise_loss_weight (`List[float]`, *optional*):
                 Manual weights for summing losses across different heads (Text vs Audio channels).
@@ -477,8 +477,8 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         Returns:
         """
 
-        if len(input_ids.shape) != 3 or input_ids.shape[-1] != self.config.num_codebooks + 1:
-            raise ValueError("`Input_ids`'s shape should be exactly (batch_size, sequence_length, 1 + num_codebooks).")
+        if len(input_ids.shape) != 3 or input_ids.shape[-1] != self.config.n_codebooks + 1:
+            raise ValueError("`Input_ids`'s shape should be exactly (batch_size, sequence_length, 1 + n_codebooks).")
 
         # 1. Prepare Embeddings
         if inputs_embeds is None:
@@ -644,8 +644,8 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
         device = input_ids.device
         current_input_ids = input_ids
         current_attention_mask = attention_mask
-        batch_size, seq_len, num_codebooks = input_ids.shape
-        num_codebooks -= 1
+        batch_size, seq_len, n_codebooks = input_ids.shape
+        n_codebooks -= 1
 
         generation_ids = input_ids[:]
         is_stopping = torch.zeros(batch_size, dtype=torch.bool, device=device)
@@ -689,16 +689,16 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
             next_token_logits = [
                 logit[:, -1, :] / text_temperature if logit_idx == 0 else logit[:, -1, :] / audio_temperature
                 for logit_idx, logit in enumerate(outputs.logits)
-            ]  # List, len=num_codebooks+1, [batch_size, 1, vocab_size];
+            ]  # List, len=n_codebooks+1, [batch_size, 1, vocab_size];
             next_token_logits[0] = next_token_logits[0].clone()
             next_text_token = torch.full((batch_size,), self.config.pad_token_id, device=device)
-            next_text_token[~is_stopping & (delayed_lengths < num_codebooks)] = (
+            next_text_token[~is_stopping & (delayed_lengths < n_codebooks)] = (
                 self.config.audio_assistant_delay_slot_token_id
             )
-            is_audio_eos = ~is_stopping & (delayed_lengths == num_codebooks)
+            is_audio_eos = ~is_stopping & (delayed_lengths == n_codebooks)
             next_text_token[is_audio_eos] = self.config.audio_end_token_id
             is_audio[is_audio_eos] = False
-            sampling_text_mask = ~is_stopping & (delayed_lengths > num_codebooks)
+            sampling_text_mask = ~is_stopping & (delayed_lengths > n_codebooks)
             next_token_logits[0][~is_audio] = next_token_logits[0][~is_audio].index_fill(
                 -1, pre_exclude_mask0, float("-inf")
             )
@@ -707,7 +707,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
             )
             if time_step == 0:
                 next_token_logits[0][..., 151662] = float("-inf")
-            if time_step <= num_codebooks:
+            if time_step <= n_codebooks:
                 next_token_logits[0][..., self.config.im_end_token_id] = float("-inf")
 
             next_text_token[sampling_text_mask] = _sample_token(
@@ -719,15 +719,13 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
             is_audio[next_text_token == self.config.audio_start_token_id] = True
             is_stopping[next_text_token == self.config.im_end_token_id] = True
 
-            next_audio_tokens = torch.full(
-                (batch_size, num_codebooks), self.config.codebook_pad_token_id, device=device
-            )
+            next_audio_tokens = torch.full((batch_size, n_codebooks), self.config.codebook_pad_token_id, device=device)
 
-            pre_audio_mask = audio_lengths.unsqueeze(1) > torch.arange(num_codebooks, dtype=int, device=device).expand(
-                batch_size, num_codebooks
+            pre_audio_mask = audio_lengths.unsqueeze(1) > torch.arange(n_codebooks, dtype=int, device=device).expand(
+                batch_size, n_codebooks
             )
             post_audio_mask = (
-                torch.arange(num_codebooks, dtype=int, device=device).expand(batch_size, num_codebooks)
+                torch.arange(n_codebooks, dtype=int, device=device).expand(batch_size, n_codebooks)
                 > delayed_lengths.unsqueeze(1) - 1
             )
             post_audio_mask[delayed_lengths == torch_int64_max] = True
@@ -767,7 +765,7 @@ class MossTTSDelayModel(MossTTSDelayPreTrainedModel):
                 & (next_text_token == self.config.audio_assistant_delay_slot_token_id)
             ] = 0
             delayed_lengths[delayed_lengths != torch_int64_max] += 1
-            delayed_lengths[delayed_lengths > num_codebooks] = torch_int64_max
+            delayed_lengths[delayed_lengths > n_codebooks] = torch_int64_max
 
             current_input_ids = torch.cat([next_text_token[:, None, None], next_audio_tokens[:, None, :]], dim=2)
             current_attention_mask = torch.cat([current_attention_mask, (~is_stopping).unsqueeze(-1)], dim=-1)

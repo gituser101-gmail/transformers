@@ -40,7 +40,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model (Qwen3).
         initializer_range (`float`, *optional*, defaults to 0.02):
             The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
-        num_codebooks (`int`, *optional*, defaults to 32):
+        n_codebooks (`int`, *optional*, defaults to 32):
             Number of additional VQ (Vector Quantization) heads/channels for audio.
             Determines the number of codebooks used in the audio representation.
         pad_token_id (`int`, *optional*, defaults to 151643):
@@ -77,7 +77,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
         self,
         language_config: Qwen3Config | dict | None = None,
         initializer_range: float = 0.02,
-        num_codebooks: int = 32,
+        n_codebooks: int = 32,
         pad_token_id: int = 151643,
         im_start_token_id: int = 151644,
         im_end_token_id: int = 151645,
@@ -96,7 +96,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             Configuration for the backbone language model.
         initializer_range (`float`, *optional*, defaults to 0.02):
             Standard deviation used to initialize weights.
-        num_codebooks (`int`, *optional*, defaults to 32):
+        n_codebooks (`int`, *optional*, defaults to 32):
             Number of audio VQ codebook channels.
         pad_token_id (`int`, *optional*, defaults to 151643):
             Padding token id for the text channel.
@@ -129,7 +129,7 @@ class MossTTSDelayConfig(PreTrainedConfig):
             self.language_config = language_config
 
         self.initializer_range = initializer_range
-        self.num_codebooks = num_codebooks
+        self.n_codebooks = n_codebooks
         self.codebook_size = codebook_size
         self.audio_user_slot_token_id = audio_user_slot_token_id
         self.audio_assistant_gen_slot_token_id = audio_assistant_gen_slot_token_id

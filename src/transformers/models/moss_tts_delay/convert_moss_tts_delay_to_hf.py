@@ -28,7 +28,7 @@ logging.set_verbosity_info()
 
 
 CONFIG_KEY_MAPPING = {
-    "n_vq": "num_codebooks",
+    "n_vq": "n_codebooks",
     "audio_vocab_size": "codebook_size",
     "audio_pad_code": "codebook_pad_token_id",
 }
