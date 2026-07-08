@@ -1955,7 +1955,15 @@ class GenerationMixin(ContinuousMixin):
             generation_config.cache_implementation = "dynamic_full"
 
         dynamic_cache_kwargs = {}
-        dynamic_cache_kwargs["config"] = self.config.get_text_config(decoder=True)
+        # Linear-attention and MiniMax-M3 sparse layers always need the config, otherwise `DynamicCache` builds them a
+        # plain attention layer instead of their dedicated cache class.
+        text_config = self.config.get_text_config(decoder=True)
+        needs_config = any(
+            x in ("mamba", "conv", "linear_attention", "minimax_m3_sparse")
+            for x in (getattr(text_config, "layer_types", []) or [])
+        )
+        if generation_config.cache_implementation != "dynamic_full" or needs_config:
+            dynamic_cache_kwargs["config"] = text_config
 
         if generation_config.cache_implementation == "offloaded":
             dynamic_cache_kwargs["offloading"] = True
