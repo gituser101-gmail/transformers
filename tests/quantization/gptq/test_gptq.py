@@ -26,6 +26,7 @@ from transformers.testing_utils import (
     require_torch_gpu,
     require_torch_multi_gpu,
     slow,
+    torch_device,
 )
 from transformers.utils import is_gptqmodel_available
 
@@ -105,6 +106,7 @@ class GPTQTest(unittest.TestCase):
     EXPECTED_OUTPUTS.add("Hello my name is John and I am a very friendly and caring")
     EXPECTED_OUTPUTS.add("Hello my name is Nils, I am a student in the field")
     EXPECTED_OUTPUTS.add("Hello my name is Michael, I am a professional photographer and I")
+    EXPECTED_OUTPUTS.add("Hello my name is Nils and I am a professional photographer.")
 
     # this seems a little small considering that we are doing 4bit quant but we have a small model and ww don't quantize the embeddings
     EXPECTED_RELATIVE_DIFFERENCE = 1.664253062
@@ -237,12 +239,12 @@ class GPTQTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdirname:
             self.tokenizer.save_pretrained(tmpdirname)
             self.quantized_model.save_pretrained(tmpdirname)
-            if self.device_map == "cpu":
+            quantized_model_from_saved = AutoModelForCausalLM.from_pretrained(tmpdirname, device_map=self.device_map)
+
+            if self.device_map == "cpu" or torch_device == "xpu":
                 quant_type = "torch_fused"
             else:
                 quant_type = "exllamav2"
-            quantized_model_from_saved = AutoModelForCausalLM.from_pretrained(tmpdirname, device_map=self.device_map)
-
             self.check_quantized_layers_type(quantized_model_from_saved, quant_type)
             self.check_inference_correctness(quantized_model_from_saved)
 
@@ -258,8 +260,8 @@ class GPTQTest(unittest.TestCase):
             self.check_inference_correctness(quantized_model_from_saved)
 
 
-@require_torch_gpu
-class GPTQTestCUDA(GPTQTest):
+@unittest.skipUnless(torch_device in {"cuda", "xpu"}, "test requires CUDA or XPU")
+class GPTQTestAccelerator(GPTQTest):
     device_map = {"": 0}
 
     def test_change_loading_attributes(self):
@@ -274,14 +276,19 @@ class GPTQTestCUDA(GPTQTest):
                 device_map=self.device_map,
             )
             self.assertEqual(quantized_model_from_saved.config.quantization_config.bits, self.bits)
-            quant_type = "exllamav2" if self.device_map != "cpu" else "torch"
+            if self.device_map == "cpu":
+                quant_type = "torch"
+            elif torch_device == "xpu":
+                quant_type = "torch_fused"
+            else:
+                quant_type = "exllamav2"
             self.check_quantized_layers_type(quantized_model_from_saved, quant_type)
             self.check_inference_correctness(quantized_model_from_saved)
 
 
 @require_accelerate
 @require_torch_multi_gpu
-class GPTQTestDeviceMap(GPTQTestCUDA):
+class GPTQTestDeviceMap(GPTQTestAccelerator):
     device_map = "auto"
 
 
