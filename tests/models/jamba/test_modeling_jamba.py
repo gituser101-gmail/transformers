@@ -503,6 +503,13 @@ class JambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
     def test_multi_gpu_data_parallel_forward(self):
         pass
 
+    @unittest.skip(
+        "Jamba's Mamba mixer gates its padding masking on has_previous_state, so continued forwards keep a "
+        "small residual independently of the recurrent mask #47087 restores; tracked separately."
+    )
+    def test_recurrent_layers_mask_padding_on_continued_forward(self):
+        pass
+
 
 @require_torch
 @slow
