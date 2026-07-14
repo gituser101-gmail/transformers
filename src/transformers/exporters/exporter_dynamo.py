@@ -43,6 +43,7 @@ import copy
 import importlib
 import inspect
 import sys
+import types
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from typing import Any
@@ -351,8 +352,8 @@ def _reshaped_vision_attention_forward(
         enable_gqa=getattr(self, "num_key_value_heads", self.num_heads) != self.num_heads,
     )
 
-    # (n_seg, heads, seg_len, dim) → (n_seg, seg_len, heads, dim) → (seq, heads*dim)
-    attn_output = attn_output.transpose(1, 2).reshape(seq_length, -1).contiguous()
+    # (n_seg, heads, seg_len, dim) → (n_seg, seg_len, heads, dim) → (seq, heads*dim).
+    attn_output = attn_output.transpose(1, 2).reshape(seq_length, -1)
     out_proj = self.proj if hasattr(self, "proj") else self.out_proj
     attn_output = out_proj(attn_output)
 
@@ -382,6 +383,8 @@ def _reshaped_vision_attention_forward(
     "transformers.models.glm_image.modeling_glm_image.GlmImageVisionAttention.forward",
     # Separate `.q` / `.k` / `.v` + single rotary tensor + `.proj`
     "transformers.models.qwen2_5_omni.modeling_qwen2_5_omni.Qwen2_5OmniVisionAttention.forward",
+    # Separate `q_proj`/`k_proj`/`v_proj` + `(cos, sin)` rotary + `.proj` (single return)
+    "transformers.models.kimi_k25.modeling_kimi_k25.Kimi_K25VisionAttention.forward",
     # Separate `_proj` + `(cos, sin)` rotary + `.out_proj` (tuple return)
     "transformers.models.video_llama_3.modeling_video_llama_3.VideoLlama3VisionAttention.forward",
     "transformers.models.paddleocr_vl.modeling_paddleocr_vl.PaddleOCRVisionAttention.forward",
@@ -449,6 +452,22 @@ def _flatten_to_context(obj: Any, tensors: list) -> Any:
     if isinstance(obj, torch.layout):
         return {"_t": "layout", "n": str(obj).removeprefix("torch.")}
     if isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+        # A Sym* that has already specialized to a concrete constant is not a genuine dynamic
+        # graph output — bake it as a plain scalar instead of a leaf. Leaving it as a leaf makes
+        # flatten non-deterministic: the same field can be a constant-valued SymInt at one trace
+        # point (the dynamo out_spec capture) and an already-materialized python scalar at another
+        # (the aot-decomposition retrace), so the leaf count flips and `treespec.unflatten` fails
+        # with an off-by-one. deepseek_v4 hits this via two sibling cache layers
+        # (DeepseekV4HCACache / DeepseekV4CSACache) sharing a `cumulative_length` counter that one
+        # path leaves as a constant SymInt and the other as a python int.
+        if isinstance(obj, torch.SymBool):
+            const = obj.node.maybe_as_bool()
+        elif isinstance(obj, torch.SymFloat):
+            const = obj.node.maybe_as_float()
+        else:
+            const = obj.node.maybe_as_int()
+        if const is not None:
+            return const
         idx = len(tensors)
         tensors.append(obj)
         return {"_t": "sym", "i": idx}
@@ -471,12 +490,21 @@ def _flatten_to_context(obj: Any, tensors: list) -> Any:
             "p": _class_to_path(cls),
             "v": [_flatten_to_context(i, tensors) for i in obj],
         }
+    if isinstance(obj, types.MethodType):
+        # Self-bound methods are handled by the `"obj"` branch below (rebound to the
+        # reconstructed instance); a bare bound method has no instance to rebind to.
+        raise TypeError("Cannot flatten a bound method not stored on its own instance for pytree context")
     if hasattr(obj, "__dict__"):
-        return {
-            "_t": "obj",
-            "p": _class_to_path(cls),
-            "s": {k: _flatten_to_context(v, tensors) for k, v in vars(obj).items()},
-        }
+        state = {}
+        for k, v in vars(obj).items():
+            if isinstance(v, types.MethodType) and v.__self__ is obj:
+                # Methods bound onto the instance itself (e.g. recurrent_gemma binds
+                # `get_seq_length` onto its `DynamicCache`) — store the underlying
+                # function's import path; unflatten rebinds it to the new instance.
+                state[k] = {"_t": "method", "f": f"{v.__func__.__module__}:{v.__func__.__qualname__}"}
+            else:
+                state[k] = _flatten_to_context(v, tensors)
+        return {"_t": "obj", "p": _class_to_path(cls), "s": state}
 
     raise TypeError(f"Cannot flatten {type(obj).__name__} for pytree context")
 
@@ -523,9 +551,12 @@ def _unflatten_from_context(ctx: Any, tensors: list) -> Any:
             return cls(*items)  # NamedTuple (requires positional args)
     if t == "obj":
         cls = _path_to_class(ctx["p"])
-        state = {k: _unflatten_from_context(v, tensors) for k, v in ctx["s"].items()}
         instance = cls.__new__(cls)
-        instance.__dict__.update(state)
+        for k, v in ctx["s"].items():
+            if type(v) is dict and v.get("_t") == "method":
+                instance.__dict__[k] = _path_to_class(v["f"]).__get__(instance)
+            else:
+                instance.__dict__[k] = _unflatten_from_context(v, tensors)
         return instance
 
     raise TypeError(f"Unknown tag {t!r} in pytree context")
@@ -564,6 +595,13 @@ def _iter_subclasses(cls: type):
     for subclass in cls.__subclasses__():
         yield subclass
         yield from _iter_subclasses(subclass)
+
+
+def is_cache_object(value: Any) -> bool:
+    """Whether ``value`` is a cache — a [`Cache`] instance or a model-specific class following
+    the ``*Cache`` naming convention (e.g. ``xLSTMCache``, ``MimiConv1dPaddingCache``), matching
+    what [`register_cache_pytrees_for_model`] registers as pytree nodes."""
+    return isinstance(value, Cache) or type(value).__name__.endswith("Cache")
 
 
 def register_cache_pytrees_for_model(model: PreTrainedModel):
