@@ -34,6 +34,7 @@ from .utils import (
     distribute_model,
     gather_full_state_dict,
     initialize_fully_sharded_data_parallelism,
+    initialize_pipeline_parallelism,
     save_model_checkpoint_distributed,
 )
 
@@ -153,6 +154,8 @@ class DistributedMixin:
             )
         elif distributed_config.fsdp_size > 1:
             device_map, device_mesh = initialize_fully_sharded_data_parallelism(distributed_config)
+        elif distributed_config.pp_size > 1:
+            device_map, device_mesh = initialize_pipeline_parallelism(distributed_config)
 
         distributed_config.validate()
         return distributed_config, device_map, device_mesh
