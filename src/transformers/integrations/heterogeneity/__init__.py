@@ -14,9 +14,22 @@
 # limitations under the License.
 
 from .configuration_utils import AmbiguousGlobalPerLayerAttributeError, HeterogeneousConfigMixin
+from .heterogeneous_modeling_spec import HeterogeneousModelingSpec, SkipDescriptor, get_heterogeneous_modeling_spec
+from .modeling_utils import (
+    apply_heterogeneous_modeling,
+    wrap_model_init_with_heterogeneous_cleanup,
+)
+from .skip_utils import ReturnEntry, get_skip_replacement
 
 
 __all__ = [
     "AmbiguousGlobalPerLayerAttributeError",
     "HeterogeneousConfigMixin",
+    "HeterogeneousModelingSpec",
+    "ReturnEntry",
+    "SkipDescriptor",
+    "apply_heterogeneous_modeling",
+    "get_heterogeneous_modeling_spec",
+    "get_skip_replacement",
+    "wrap_model_init_with_heterogeneous_cleanup",
 ]
