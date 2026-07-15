@@ -20,13 +20,13 @@ Requirements: CUDA, `kernels`, `nvidia-cutlass-dsl`, has_gate=True.
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 
 from ..utils import logging
+from ..utils.versions import require_version
 from .hub_kernels import lazy_load_kernel
 from .tensor_parallel import to_local
 
@@ -35,6 +35,10 @@ logger = logging.get_logger(__name__)
 
 # Map activation function names from HF config to SonicMoE epilogue names
 ACT_MAP = {"silu": "swiglu", "gelu": "geglu", "relu": "reglu"}
+
+# Maximum supported versions of the sonic-moe build dependencies. Newer releases have not been
+# validated against the kernel and may break its CuteDSL / TVM FFI dispatch, so we refuse to load.
+DEPENDENCY_REQUIREMENTS = ["nvidia-cutlass-dsl<=4.5.2", "apache-tvm-ffi<=0.1.9"]
 
 
 @dataclass(frozen=True)
@@ -45,14 +49,35 @@ class SonicMoE:
     moe_general_routing_inputs: Callable
 
 
-@functools.cache
-def _load_sonicmoe_kernel() -> SonicMoE:
+# Cache only a successful load: a loaded kernel stays valid, but failures aren't cached so the
+# loader can retry as the environment changes between attempts (e.g. a missing dependency gets
+# installed). Retrying is cheap and `lazy_load_kernel` dedupes its warnings via `warning_once`.
+# A module global rather than `@functools.cache`: when Dynamo traces into a call to a
+# `functools.cache`-wrapped function it warns ("Dynamo detected a call to a `functools.lru_cache`-
+# wrapped function ... ignores the cache wrapper and directly traces") on every compile; reading a
+# plain global is silent.
+_SONICMOE: SonicMoE | None = None
+
+
+@torch._dynamo.allow_in_graph
+def _load_sonicmoe_kernel() -> None:
     """
-    Load sonic-moe once and return its entry points.
+    Load sonic-moe once into the `_SONICMOE` module global.
+
+    `@allow_in_graph` makes `torch.compile` treat the untraceable hub download + dynamic import as a
+    single opaque node instead of tracing into it; it returns `None` (proxyable) and populates the
+    global, which `load_sonicmoe_kernel` then returns.
+
+    Under NO circumstances may this function return a value: an `@allow_in_graph` fx node's
+    return must be proxyable, and returning the bundle (e.g. from the warm-cache
+    short-circuit) breaks torch.compile with `Unsupported: torch.* op returned non-Tensor`.
 
     Raises `ImportError` if CUDA/hardware requirements are not met, or if the kernel or
     required symbols are not found.
     """
+    global _SONICMOE
+    if _SONICMOE is not None:
+        return
 
     if not torch.cuda.is_available():
         raise ImportError(
@@ -65,6 +90,19 @@ def _load_sonicmoe_kernel() -> SonicMoE:
         raise ImportError(
             f"sonic-moe requires a Hopper (SM90+) or newer GPU, but the current device "
             f"has compute capability {major}.x. Use a different `experts_implementation`."
+        )
+
+    problems = []
+    for requirement in DEPENDENCY_REQUIREMENTS:
+        try:
+            require_version(requirement)
+        except ImportError as e:
+            problems.append(str(e))
+    if problems:
+        raise ImportError(
+            "sonic-moe dependency requirements are not met:\n"
+            + "\n".join(f"- {p}" for p in problems)
+            + "\nFix the versions above, or use a different `experts_implementation`."
         )
 
     kernel = lazy_load_kernel("sonic-moe")
@@ -91,10 +129,15 @@ def _load_sonicmoe_kernel() -> SonicMoE:
             "Make sure you have the `kernels` package and `nvidia-cutlass-dsl` installed."
         )
 
-    return SonicMoE(
+    _SONICMOE = SonicMoE(
         activation_type_enum=activation_type_enum,
         moe_general_routing_inputs=moe_general_routing_inputs,
     )
+
+
+def load_sonicmoe_kernel() -> SonicMoE:
+    _load_sonicmoe_kernel()
+    return _SONICMOE
 
 
 @torch._dynamo.allow_in_graph
@@ -121,11 +164,9 @@ def _sonicmoe_wrapper(
     flows normally. The decorator must be applied at module load time, not inside the compiled
     function — hence this shim plus the `allow_in_graph` decorator above.
     """
-    sonicmoe = _load_sonicmoe_kernel()
+    sonicmoe = load_sonicmoe_kernel()
     activation_type_enum = sonicmoe.activation_type_enum
-    activation_type = getattr(
-        activation_type_enum, ACT_MAP.get(act_name, "swiglu").upper(), activation_type_enum.SWIGLU
-    )
+    activation_type = getattr(activation_type_enum, ACT_MAP[act_name].upper())
     output, _ = sonicmoe.moe_general_routing_inputs(
         hidden_states,
         router_scores,
@@ -177,6 +218,9 @@ def sonicmoe_experts_forward(
 
     # Map activation function
     act_name = getattr(self.config, "hidden_act", "silu").lower()
+    if act_name not in ACT_MAP:
+        raise ValueError(f"sonicmoe does not support the {act_name!r} activation; expected one of {sorted(ACT_MAP)}.")
+
     # Permute weights as expected by sonic-moe (E=num_experts, H=hidden_size, I=intermediate_size).
     # Non-transposed: gate_up_proj is (E, 2*I, H), down_proj is (E, H, I) -> permute(1, 2, 0).
     # Transposed: gate_up_proj is (E, H, 2*I), down_proj is (E, I, H) -> permute(2, 1, 0).
